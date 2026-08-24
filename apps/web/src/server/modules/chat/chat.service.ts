@@ -29,6 +29,10 @@ import {
   type MaterializedAssistantAnswer,
 } from '../assistant/assistantResponse';
 
+type AccessScopeResolver = (userId: string) => Promise<string[]>;
+
+const defaultAccessScopeResolver: AccessScopeResolver = async () => ['all_users'];
+
 export class ChatService {
   constructor(
     private readonly sessions: SessionRepository,
@@ -37,6 +41,7 @@ export class ChatService {
     private readonly logs: LogService = new NoopLogService(),
     private readonly knowledgeMaps?: KnowledgeMapService,
     private readonly sourceLinks: SourceLinkResolver = new DirectSourceLinkResolver(),
+    private readonly resolveAccessScopes: AccessScopeResolver = defaultAccessScopeResolver,
   ) {}
 
   async chat(
@@ -52,9 +57,14 @@ export class ChatService {
       sources: [],
     };
     let pipelineFailure: AiFailure | undefined;
+    let authorizedAccessScopes: string[] | undefined;
 
     try {
-      retrieval = await this.rag.retrieve(request.message, { webSearchEnabled });
+      authorizedAccessScopes = await this.resolveAccessScopes(ownerId);
+      retrieval = await this.rag.retrieve(request.message, {
+        webSearchEnabled,
+        allowedAccessScopes: authorizedAccessScopes,
+      });
     } catch (error) {
       pipelineFailure = normalizeAiPipelineError(error, {
         errorName: 'AiRetrievalError',
@@ -83,7 +93,7 @@ export class ChatService {
         roadmapReference = await this.resolveRoadmapReference(
           session,
           request.referencedNodeId,
-          ownerId,
+          authorizedAccessScopes ?? [],
         );
       } catch (error) {
         pipelineFailure = normalizeAiPipelineError(error, {
@@ -175,7 +185,11 @@ export class ChatService {
       resolvedSources = { sources: [], status: 'ready' };
     } else {
       try {
-        resolvedSources = await this.sourceLinks.resolveSources(answerSources, ownerId);
+        resolvedSources = await this.sourceLinks.resolveSources(
+          answerSources,
+          ownerId,
+          authorizedAccessScopes,
+        );
       } catch (error) {
         const failure = normalizeAiPipelineError(error, {
           errorName: 'AiSourceResolutionError',
@@ -215,6 +229,11 @@ export class ChatService {
         ? { sourceLinkStatus: 'unavailable' as const }
         : {}),
     };
+    const responseSession = await this.sourceLinks.hydrateSession(
+      withAuthorizedResponseMessage(savedSession, responseAssistantMessage),
+      ownerId,
+      authorizedAccessScopes,
+    );
 
     if (answer.usage) {
       await this.recordAiUsageSafely({
@@ -227,7 +246,7 @@ export class ChatService {
 
     return {
       message: responseAssistantMessage,
-      session: withAuthorizedResponseMessage(savedSession, responseAssistantMessage),
+      session: responseSession,
       sources: resolvedSources.sources,
       guideNodeIds: responseGuideNodeIds,
       focusStepIds: assistantMessage.focusStepIds,
@@ -238,14 +257,13 @@ export class ChatService {
   private async resolveRoadmapReference(
     session: OnboardingSession,
     nodeId: string | undefined,
-    ownerId: string,
+    accessScopes: string[],
   ): Promise<{ reference?: RoadmapNodeReference; sources: SourceProvenance[] }> {
     if (!nodeId) return { sources: [] };
 
     if (this.knowledgeMaps) {
-      const scopes = await this.knowledgeMaps.accessScopesFor(ownerId);
-      const map = await this.knowledgeMaps.getPublished(scopes);
-      const node = await this.knowledgeMaps.getNodeDetail(map.versionId, nodeId, scopes);
+      const map = await this.knowledgeMaps.getPublished(accessScopes);
+      const node = await this.knowledgeMaps.getNodeDetail(map.versionId, nodeId, accessScopes);
       return {
         reference: { nodeId: node.id, title: node.title, summary: node.summary },
         sources: node.sources,

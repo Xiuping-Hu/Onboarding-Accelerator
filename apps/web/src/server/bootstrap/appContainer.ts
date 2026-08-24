@@ -159,7 +159,15 @@ export function createAppContainer() {
     resolveAccessScopes: resolveRagAccessScopes,
   });
   const sourceLinks = new SourceLinkService(rag, resolveRagAccessScopes, knowledgeMaps);
-  const chat = new ChatService(sessions, rag, answers, logs, knowledgeMaps, sourceLinks);
+  const chat = new ChatService(
+    sessions,
+    rag,
+    answers,
+    logs,
+    knowledgeMaps,
+    sourceLinks,
+    resolveRagAccessScopes,
+  );
   const onboardingRepository = prisma
     ? new PrismaOnboardingRepository(prisma)
     : new FileOnboardingRepository(join(dirname(config.sessionStorePath), 'onboarding-plans.json'));

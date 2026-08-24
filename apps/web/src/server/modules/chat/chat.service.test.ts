@@ -6,7 +6,7 @@ import type { AnswerProvider } from '../../core/ports/answerProvider';
 import { NoopLogService, type AiFailureLogInput, type AiUsageLogInput } from '../../logService';
 import type { RagRetriever } from '../rag/rag.service';
 import { InMemorySessionRepository } from '../../sessionRepository';
-import type { SourceLinkResolver } from '../../sourceLinkService';
+import { SourceLinkService, type SourceLinkResolver } from '../../sourceLinkService';
 import { ChatService, normalizeCitationSegments } from './chat.service';
 
 void test('normalizes structured citations only when every source ID was retrieved', () => {
@@ -125,6 +125,105 @@ void test('chat persists an explicit roadmap node reference and uses its evidenc
   assert.deepEqual(persistedSession.chatHistory[1]?.citationSegments, [
     { markdown: 'Use the referenced roadmap evidence.', sourceIds: ['source-access'] },
   ]);
+});
+
+void test('chat keeps earlier source links authorized after each new response', async () => {
+  const ownerId = 'source-history-user';
+  const sessions = new InMemorySessionRepository();
+  const session = await sessions.create({ title: 'Source history' }, ownerId);
+  const retrievedSource = {
+    id: 'handbook-chunk',
+    title: 'Employee handbook',
+    excerpt: 'Complete the first-week checklist.',
+    uri: 'kb://handbook',
+    sourceType: 'knowledge_base' as const,
+    metadata: { rootSourceId: 'handbook', accessScope: 'engineering' },
+  };
+  const retrievalScopes: Array<string[] | undefined> = [];
+  const rag: RagRetriever = {
+    retrieve: async (query, options) => {
+      retrievalScopes.push(options.allowedAccessScopes);
+      return {
+        query,
+        sources: [retrievedSource],
+        knowledgeBaseSources: [retrievedSource],
+        webSources: [],
+      };
+    },
+  };
+  const answers: AnswerProvider = {
+    answer: async ({ sources }) => ({
+      kind: 'answered',
+      content: 'Complete the first-week checklist.',
+      citationSegments: [
+        { markdown: 'Complete the first-week checklist.', sourceIds: [sources[0]!.id] },
+      ],
+    }),
+  };
+  let accessScopeLookups = 0;
+  const resolveAccessScopes = async () => {
+    accessScopeLookups += 1;
+    return ['engineering'];
+  };
+  let historicalSourceLookups = 0;
+  const sourceLinks = new SourceLinkService(
+    {
+      resolveSource: async (sourceId, options) => {
+        historicalSourceLookups += 1;
+        assert.equal(sourceId, 'handbook');
+        assert.deepEqual(options.allowedAccessScopes, ['engineering']);
+        return { ...retrievedSource, id: 'handbook' };
+      },
+    },
+    resolveAccessScopes,
+  );
+  const chat = new ChatService(
+    sessions,
+    rag,
+    answers,
+    new NoopLogService(),
+    undefined,
+    sourceLinks,
+    resolveAccessScopes,
+  );
+
+  await chat.chat(
+    session.id,
+    { sessionId: session.id, message: 'What comes first?', webSearchEnabled: false },
+    ownerId,
+  );
+  const secondResponse = await chat.chat(
+    session.id,
+    { sessionId: session.id, message: 'What comes after that?', webSearchEnabled: false },
+    ownerId,
+  );
+  const assistantMessages =
+    secondResponse.session?.chatHistory.filter((message) => message.role === 'assistant') ?? [];
+
+  assert.equal(accessScopeLookups, 2);
+  assert.deepEqual(retrievalScopes, [['engineering'], ['engineering']]);
+  assert.equal(historicalSourceLookups, 1);
+  assert.equal(assistantMessages.length, 2);
+  assert.ok(
+    assistantMessages.every(
+      (message) =>
+        message.sources?.[0]?.href === '/api/sources/handbook' &&
+        message.sources[0].excerpt === 'Complete the first-week checklist.' &&
+        message.sourceLinkStatus === undefined,
+    ),
+  );
+
+  const persistedSession = await sessions.get(session.id, ownerId);
+  assert.ok(
+    persistedSession.chatHistory
+      .filter((message) => message.role === 'assistant')
+      .every(
+        (message) =>
+          message.sources?.[0]?.href === undefined &&
+          message.sources?.[0]?.excerpt ===
+            'Evidence is resolved after the current access policy is checked.',
+      ),
+  );
 });
 
 void test('chat returns application-owned unsupported copy without retrieval narration', async () => {

@@ -36,6 +36,20 @@ void test('uses direct HTTP links and internal routes for resolved company sourc
   assert.equal(result.sources[1]?.href, '/api/sources/handbook');
 });
 
+void test('reuses access scopes already authorized for the live chat retrieval', async () => {
+  let accessScopeLookups = 0;
+  const service = new SourceLinkService({ resolveSource: async () => null }, async () => {
+    accessScopeLookups += 1;
+    throw new Error('live responses must reuse the retrieval authorization');
+  });
+
+  const result = await service.resolveSources([resolvedKnowledgeSource], 'user-1', ['engineering']);
+
+  assert.equal(accessScopeLookups, 0);
+  assert.equal(result.status, 'ready');
+  assert.equal(result.sources[0]?.href, '/api/sources/handbook');
+});
+
 void test('reauthorizes and hydrates redacted historical source references', async () => {
   const service = createService();
   const session: OnboardingSession = {
@@ -51,6 +65,7 @@ void test('reauthorizes and hydrates redacted historical source references', asy
         role: 'assistant',
         content: 'Read the handbook.',
         createdAt: '2026-07-28T00:00:00.000Z',
+        sourceLinkStatus: 'unavailable',
         sources: [
           {
             id: 'handbook',
@@ -69,6 +84,47 @@ void test('reauthorizes and hydrates redacted historical source references', asy
   assert.equal(source?.title, 'Employee handbook');
   assert.equal(source?.excerpt, 'Approved handbook excerpt.');
   assert.equal(source?.href, '/api/sources/handbook');
+  assert.equal(hydrated.chatHistory[0]?.sourceLinkStatus, undefined);
+});
+
+void test('resolves access scopes once while hydrating an entire chat history', async () => {
+  let accessScopeLookups = 0;
+  const service = new SourceLinkService(
+    { resolveSource: async () => resolvedKnowledgeSource },
+    async () => {
+      accessScopeLookups += 1;
+      return ['all_users'];
+    },
+  );
+  const session: OnboardingSession = {
+    id: 'session-1',
+    title: 'Plan',
+    createdAt: '2026-07-28T00:00:00.000Z',
+    updatedAt: '2026-07-28T00:00:00.000Z',
+    settings: { webSearchEnabled: false },
+    guide: { rootNodeIds: [], nodes: {}, expandedNodeIds: [] },
+    chatHistory: ['message-1', 'message-2'].map((id) => ({
+      id,
+      role: 'assistant' as const,
+      content: 'Read the handbook.',
+      createdAt: '2026-07-28T00:00:00.000Z',
+      sources: [
+        {
+          id: 'handbook',
+          title: 'Stored title',
+          excerpt: PERSISTED_SOURCE_EXCERPT,
+          sourceType: 'knowledge_base' as const,
+        },
+      ],
+    })),
+  };
+
+  const hydrated = await service.hydrateSession(session, 'user-1');
+
+  assert.equal(accessScopeLookups, 1);
+  assert.ok(
+    hydrated.chatHistory.every((message) => message.sources?.[0]?.href === '/api/sources/handbook'),
+  );
 });
 
 void test('fails closed without returning source metadata when resolution fails', async () => {

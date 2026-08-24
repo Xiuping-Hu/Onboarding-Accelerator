@@ -98,7 +98,11 @@ export class PgvectorKnowledgeBase {
               1 as score
        from knowledge_chunks chunks
        left join knowledge_sources sources on sources.id = chunks.source_id
-       where chunks.id = ${sourceId}
+       where (
+           chunks.id = ${sourceId}
+           or chunks.source_id = ${sourceId}
+           or chunks.metadata->>'rootSourceId' = ${sourceId}
+         )
          and chunks.embedding_profile = ${this.embeddingProfile}
          and coalesce(chunks.metadata->>'accessScope', sources.access_scope, 'all_users')
              in (${Prisma.join(allowedAccessScopes)})
@@ -109,6 +113,13 @@ export class PgvectorKnowledgeBase {
              and chunks.source_version_id is not distinct from sources.current_version_id
            )
          )
+       order by case
+                  when chunks.id = ${sourceId} then 0
+                  when chunks.source_id = ${sourceId} then 1
+                  else 2
+                end,
+                chunks.updated_at desc,
+                chunks.id asc
        limit 1`);
     const row = result[0];
     if (!row) return null;

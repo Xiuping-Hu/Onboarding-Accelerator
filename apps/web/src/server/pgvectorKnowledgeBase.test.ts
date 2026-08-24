@@ -56,3 +56,49 @@ void test('PgvectorKnowledgeBase skips database lookup without an embedding', as
   assert.deepEqual(await knowledgeBase.retrieve('anything'), []);
   assert.equal(queryCount, 0);
 });
+
+void test('PgvectorKnowledgeBase resolves chunk and stable root source identities deterministically', async () => {
+  const queries: Prisma.Sql[] = [];
+  const db = {
+    $queryRaw: async (query: Prisma.Sql) => {
+      queries.push(query);
+      const id = query.values.includes('chunk-1') ? 'chunk-1' : 'root-source-chunk';
+      return [
+        {
+          id,
+          title: 'Employee handbook',
+          excerpt: 'Use the approved onboarding checklist.',
+          uri: 'kb://employee-handbook',
+          source_type: 'knowledge_base',
+          metadata: { rootSourceId: 'employee-handbook', accessScope: 'all_users' },
+          score: 1,
+        },
+      ];
+    },
+  } as unknown as PrismaDatabase;
+  const knowledgeBase = new PgvectorKnowledgeBase(db, { embed: async () => [1] });
+
+  const chunk = await knowledgeBase.resolveSource('chunk-1', ['all_users']);
+  const root = await knowledgeBase.resolveSource('employee-handbook', ['all_users']);
+
+  assert.equal(chunk?.id, 'chunk-1');
+  assert.equal(root?.id, 'root-source-chunk');
+  assert.equal(queries.length, 2);
+  for (const query of queries) {
+    assert.match(query.sql, /chunks\.id = .*or chunks\.source_id =/s);
+    assert.match(query.sql, /or chunks\.metadata->>'rootSourceId' =/);
+    assert.match(query.sql, /sources\.enabled = true/);
+    assert.match(query.sql, /source_version_id is not distinct from sources\.current_version_id/);
+    assert.match(
+      query.sql,
+      /coalesce\(chunks\.metadata->>'accessScope', sources\.access_scope, 'all_users'\).*in/s,
+    );
+    assert.match(
+      query.sql,
+      /order by case.*when chunks\.id = .*then 0.*when chunks\.source_id = .*then 1.*chunks\.updated_at desc.*chunks\.id asc/s,
+    );
+    assert.ok(query.values.includes('all_users'));
+  }
+  assert.ok(queries[0]?.values.includes('chunk-1'));
+  assert.ok(queries[1]?.values.includes('employee-handbook'));
+});

@@ -11,8 +11,16 @@ export interface ResolvedSourceSet {
 }
 
 export interface SourceLinkResolver {
-  resolveSources(sources: SourceProvenance[], userId: string): Promise<ResolvedSourceSet>;
-  hydrateSession<T extends OnboardingSession>(session: T, userId: string): Promise<T>;
+  resolveSources(
+    sources: SourceProvenance[],
+    userId: string,
+    authorizedAccessScopes?: string[],
+  ): Promise<ResolvedSourceSet>;
+  hydrateSession<T extends OnboardingSession>(
+    session: T,
+    userId: string,
+    authorizedAccessScopes?: string[],
+  ): Promise<T>;
 }
 
 export class SourceLinkService implements SourceLinkResolver {
@@ -22,12 +30,16 @@ export class SourceLinkService implements SourceLinkResolver {
     private readonly knowledgeMaps?: Pick<KnowledgeMapService, 'resolveSource'>,
   ) {}
 
-  async resolveSources(sources: SourceProvenance[], userId: string): Promise<ResolvedSourceSet> {
+  async resolveSources(
+    sources: SourceProvenance[],
+    userId: string,
+    authorizedAccessScopes?: string[],
+  ): Promise<ResolvedSourceSet> {
     if (sources.length === 0) return { sources: [], status: 'ready' };
 
     let resolved: Array<SourceProvenance | null>;
     try {
-      const accessScopes = await this.resolveAccessScopes(userId);
+      const accessScopes = authorizedAccessScopes ?? (await this.resolveAccessScopes(userId));
       resolved = await Promise.all(
         sources.map((source) => this.resolveReference(source, accessScopes)),
       );
@@ -44,9 +56,28 @@ export class SourceLinkService implements SourceLinkResolver {
     return { sources: resolved as SourceProvenance[], status: 'ready' };
   }
 
-  async hydrateSession<T extends OnboardingSession>(session: T, userId: string): Promise<T> {
+  async hydrateSession<T extends OnboardingSession>(
+    session: T,
+    userId: string,
+    authorizedAccessScopes?: string[],
+  ): Promise<T> {
+    if (!session.chatHistory.some(hasAssistantSources)) return session;
+
+    let accessScopes: string[];
+    try {
+      accessScopes = authorizedAccessScopes ?? (await this.resolveAccessScopes(userId));
+    } catch (error) {
+      console.error('Assistant source-link resolution failed.', error);
+      return {
+        ...session,
+        chatHistory: session.chatHistory.map((message) =>
+          hasAssistantSources(message) ? unavailableMessage(message) : message,
+        ),
+      };
+    }
+
     const chatHistory = await Promise.all(
-      session.chatHistory.map((message) => this.hydrateMessage(message, userId)),
+      session.chatHistory.map((message) => this.hydrateMessage(message, userId, accessScopes)),
     );
     return { ...session, chatHistory };
   }
@@ -61,12 +92,16 @@ export class SourceLinkService implements SourceLinkResolver {
     }
   }
 
-  private async hydrateMessage(message: ChatMessage, userId: string): Promise<ChatMessage> {
-    if (message.role !== 'assistant' || !message.sources?.length) return message;
+  private async hydrateMessage(
+    message: ChatMessage,
+    userId: string,
+    accessScopes: string[],
+  ): Promise<ChatMessage> {
+    if (!hasAssistantSources(message)) return message;
 
-    const resolved = await this.resolveSources(message.sources, userId);
+    const resolved = await this.resolveSources(message.sources, userId, accessScopes);
     return {
-      ...message,
+      ...withoutSourceLinkStatus(message),
       sources: resolved.sources,
       ...(resolved.status === 'unavailable' ? { sourceLinkStatus: 'unavailable' as const } : {}),
     };
@@ -126,9 +161,9 @@ export class DirectSourceLinkResolver implements SourceLinkResolver {
   async hydrateSession<T extends OnboardingSession>(session: T): Promise<T> {
     const chatHistory = await Promise.all(
       session.chatHistory.map(async (message) => {
-        if (message.role !== 'assistant' || !message.sources?.length) return message;
+        if (!hasAssistantSources(message)) return message;
         const resolved = await this.resolveSources(message.sources);
-        return { ...message, sources: resolved.sources };
+        return { ...withoutSourceLinkStatus(message), sources: resolved.sources };
       }),
     );
     return { ...session, chatHistory };
@@ -155,4 +190,20 @@ export function internalSourceHref(sourceId: string): string {
 function sourceIdentity(source: SourceProvenance): string {
   const rootSourceId = source.metadata?.rootSourceId;
   return typeof rootSourceId === 'string' && rootSourceId ? rootSourceId : source.id;
+}
+
+function hasAssistantSources(
+  message: ChatMessage,
+): message is ChatMessage & { sources: SourceProvenance[] } {
+  return message.role === 'assistant' && Boolean(message.sources?.length);
+}
+
+function unavailableMessage(message: ChatMessage): ChatMessage {
+  return { ...message, sources: [], sourceLinkStatus: 'unavailable' };
+}
+
+function withoutSourceLinkStatus(message: ChatMessage): ChatMessage {
+  const result = { ...message };
+  delete result.sourceLinkStatus;
+  return result;
 }
