@@ -1,5 +1,11 @@
 import { createStep, createWorkflow } from '@mastra/core/workflows';
 import type { SourceProvenance } from '@onboarding/shared';
+import {
+  ASSISTANT_FAILURE_RESPONSE,
+  UNSUPPORTED_INFORMATION_RESPONSE,
+} from '../../../lib/assistantResponsePolicy';
+import type { AiFailure } from '../../core/errors/aiFailure';
+import type { LogService } from '../../logService';
 import type { SessionRepository } from '../../sessionRepository';
 import type { RagRetriever } from '../rag/rag.service';
 import {
@@ -56,6 +62,7 @@ export interface RagWorkflowDependencies {
   sessions: SessionRepository;
   rag: RagRetriever;
   tools: WorkflowToolRegistry;
+  logs: LogService;
   refreshAuthorization?: (actor: WorkflowRequestContext) => Promise<WorkflowRequestContext>;
   audit?: (event: WorkflowAuditInput) => Promise<void>;
   onFinish?: (output: {
@@ -206,6 +213,9 @@ export function createRagWorkflows(dependencies: RagWorkflowDependencies) {
     requestContextSchema: WorkflowRequestContextSchema,
     retries: 2,
     execute: async ({ inputData, requestContext, runId }) => {
+      if (inputData.refined.intent === 'answer') {
+        return { ...inputData, evidence: [] };
+      }
       const actor = actorContext(requestContext);
       const retrieval = await dependencies.rag.retrieve(inputData.refined.canonicalRequest, {
         webSearchEnabled: inputData.input.webSearchEnabled,
@@ -314,7 +324,7 @@ export function createRagWorkflows(dependencies: RagWorkflowDependencies) {
       const actor = actorContext(requestContext);
       let plan = validatePlan(inputData.plan);
 
-      if (!plan.contextAssessment.sufficient) {
+      if (!plan.contextAssessment.sufficient && inputData.refined.intent !== 'answer') {
         if (!resumeData?.clarification) {
           return suspend({
             step: 'plan-checkpoint',
@@ -419,12 +429,13 @@ export function createRagWorkflows(dependencies: RagWorkflowDependencies) {
     },
   });
 
+  const executePhaseRetries = 2;
   const executePhase = createStep({
     id: 'execute-phase',
     inputSchema: RunDataSchema,
     outputSchema: RunDataSchema,
     requestContextSchema: WorkflowRequestContextSchema,
-    retries: 2,
+    retries: executePhaseRetries,
     execute: async ({ inputData, requestContext, runId, retryCount }) => {
       if (inputData.status !== 'running') return inputData;
       const completedIds = new Set(inputData.completedPhases.map((phase) => phase.phaseId));
@@ -460,6 +471,8 @@ export function createRagWorkflows(dependencies: RagWorkflowDependencies) {
           sessionId: inputData.input.sessionId,
           actorId: actor.actorId,
           actorRole: actor.actorRole,
+          requestId: actor.requestId,
+          attempt: retryCount,
           accessScopes: actor.accessScopes,
           webSearchEnabled: inputData.input.webSearchEnabled,
           idempotencyKey,
@@ -493,8 +506,19 @@ export function createRagWorkflows(dependencies: RagWorkflowDependencies) {
           status: completedPhases.length === inputData.plan.phases.length ? 'completed' : 'running',
         });
       } catch (error) {
-        if (error instanceof WorkflowToolError && error.failureClass === 'transient') {
+        if (
+          error instanceof WorkflowToolError &&
+          error.failureClass === 'transient' &&
+          retryCount < executePhaseRetries
+        ) {
           throw error;
+        }
+        if (error instanceof WorkflowToolError && error.aiFailure) {
+          await recordAiFailureSafely(dependencies.logs, error.aiFailure, {
+            userId: actor.actorId,
+            requestId: actor.requestId,
+            sessionId: inputData.input.sessionId,
+          });
         }
         const failure = failurePacket(error, {
           runId,
@@ -607,6 +631,28 @@ export function createRagWorkflows(dependencies: RagWorkflowDependencies) {
   };
 }
 
+async function recordAiFailureSafely(
+  logs: LogService,
+  failure: AiFailure,
+  context: { userId: string; requestId: string; sessionId: string },
+): Promise<void> {
+  try {
+    await logs.recordAiFailure({
+      ...failure,
+      operation: 'chat',
+      ...context,
+    });
+  } catch {
+    console.error(
+      JSON.stringify({
+        event: 'ai.failure_log.write_failed',
+        errorName: failure.errorName,
+        operation: 'chat',
+      }),
+    );
+  }
+}
+
 function actorContext(requestContext: {
   get<T = unknown>(key: string): T;
 }): WorkflowRequestContext {
@@ -643,14 +689,17 @@ function failurePacket(
       ...base,
       failureClass: error.failureClass,
       errorCode: error.code,
-      safeMessage: error.message,
+      safeMessage:
+        error.failureClass === 'context_gap'
+          ? UNSUPPORTED_INFORMATION_RESPONSE
+          : ASSISTANT_FAILURE_RESPONSE,
     };
   }
   return {
     ...base,
     failureClass: 'unexpected',
     errorCode: 'unexpected_tool_error',
-    safeMessage: error instanceof Error ? error.message : 'Unexpected tool error.',
+    safeMessage: ASSISTANT_FAILURE_RESPONSE,
   };
 }
 

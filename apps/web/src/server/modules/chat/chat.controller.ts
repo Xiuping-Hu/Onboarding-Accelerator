@@ -20,6 +20,7 @@ export function createChatController(service: ChatService) {
             webSearchEnabled: body.webSearchEnabled ?? false,
           },
           user.id,
+          context.requestId,
         ),
       ),
     );

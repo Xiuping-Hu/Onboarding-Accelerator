@@ -754,7 +754,6 @@ export interface RagWorkflowResponse {
     reasonCode: string;
     questions: string[];
   };
-  safeErrorCode?: string;
   createdAt: string;
   updatedAt: string;
 }

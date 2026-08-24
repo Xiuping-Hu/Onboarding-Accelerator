@@ -12,11 +12,22 @@ export interface AnswerRequest {
   guideNodeIds?: string[];
 }
 
-export interface AnswerResult {
+export interface AnsweredAnswerResult {
+  kind: 'answered';
   content: string;
-  citationSegments?: CitationSegment[];
+  citationSegments: CitationSegment[];
   usage?: AiUsageStats;
 }
+
+export type UnsupportedAnswerSubject = 'information' | 'service' | 'unknown';
+
+export interface UnsupportedAnswerResult {
+  kind: 'unsupported';
+  subject: UnsupportedAnswerSubject;
+  usage?: AiUsageStats;
+}
+
+export type AnswerResult = AnsweredAnswerResult | UnsupportedAnswerResult;
 
 export interface StructuredOutputRequest {
   system: string;
@@ -33,6 +44,6 @@ export interface StructuredOutputResult {
 }
 
 export interface AnswerProvider {
-  answer(input: AnswerRequest): Promise<AnswerResult | undefined>;
+  answer(input: AnswerRequest): Promise<AnswerResult>;
   generateStructured?(input: StructuredOutputRequest): Promise<StructuredOutputResult | undefined>;
 }

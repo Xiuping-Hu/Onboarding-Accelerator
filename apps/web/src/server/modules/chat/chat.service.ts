@@ -3,14 +3,14 @@ import type {
   ChatMessage,
   ChatRequest,
   ChatResponse,
-  CitationSegment,
   GuideNode,
   OnboardingSession,
   RoadmapNodeReference,
   SourceProvenance,
 } from '@onboarding/shared';
-import type { RagRetriever } from '../rag/rag.service';
-import type { AnswerProvider, AnswerResult } from '../../core/ports/answerProvider';
+import type { RagRetriever, RetrievalContext } from '../rag/rag.service';
+import type { AnswerProvider } from '../../core/ports/answerProvider';
+import { normalizeAiPipelineError, type AiFailure } from '../../core/errors/aiFailure';
 import { NoopLogService, type LogService } from '../../logService';
 import type { SessionRepository } from '../../sessionRepository';
 import { touchSession } from '../../sessionRepository';
@@ -18,8 +18,16 @@ import type { KnowledgeMapService } from '../knowledge-maps/knowledgeMap.applica
 import {
   DirectSourceLinkResolver,
   PERSISTED_SOURCE_EXCERPT,
+  type ResolvedSourceSet,
   type SourceLinkResolver,
 } from '../../sourceLinkService';
+import {
+  materializeFailedAnswer,
+  materializeProviderAnswer,
+  normalizeCitationSegments,
+  selectAnswerSources,
+  type MaterializedAssistantAnswer,
+} from '../assistant/assistantResponse';
 
 export class ChatService {
   constructor(
@@ -31,15 +39,62 @@ export class ChatService {
     private readonly sourceLinks: SourceLinkResolver = new DirectSourceLinkResolver(),
   ) {}
 
-  async chat(sessionId: string, request: ChatRequest, ownerId: string): Promise<ChatResponse> {
+  async chat(
+    sessionId: string,
+    request: ChatRequest,
+    ownerId: string,
+    requestId?: string,
+  ): Promise<ChatResponse> {
     const session = await this.sessions.get(sessionId, ownerId);
     const webSearchEnabled = request.webSearchEnabled ?? session.settings.webSearchEnabled;
-    const retrieval = await this.rag.retrieve(request.message, { webSearchEnabled });
-    const roadmapReference = await this.resolveRoadmapReference(
-      session,
-      request.referencedNodeId,
-      ownerId,
-    );
+    let retrieval = emptyRetrieval(request.message);
+    let roadmapReference: { reference?: RoadmapNodeReference; sources: SourceProvenance[] } = {
+      sources: [],
+    };
+    let pipelineFailure: AiFailure | undefined;
+
+    try {
+      retrieval = await this.rag.retrieve(request.message, { webSearchEnabled });
+    } catch (error) {
+      pipelineFailure = normalizeAiPipelineError(error, {
+        errorName: 'AiRetrievalError',
+        stage: 'retrieval',
+        retryable: true,
+        sanitizedMessage: 'Authorized onboarding retrieval failed.',
+      }).failure;
+    }
+
+    const partialRetrievalFailure = retrievalTraceFailure(retrieval);
+    if (!pipelineFailure && partialRetrievalFailure) {
+      if (retrieval.sources.length === 0) {
+        pipelineFailure = partialRetrievalFailure;
+      } else {
+        await this.recordAiFailureSafely(partialRetrievalFailure, {
+          operation: 'chat',
+          userId: ownerId,
+          requestId,
+          sessionId,
+        });
+      }
+    }
+
+    if (!pipelineFailure) {
+      try {
+        roadmapReference = await this.resolveRoadmapReference(
+          session,
+          request.referencedNodeId,
+          ownerId,
+        );
+      } catch (error) {
+        pipelineFailure = normalizeAiPipelineError(error, {
+          errorName: 'AiRetrievalError',
+          stage: 'retrieval',
+          retryable: true,
+          sanitizedMessage: 'The referenced onboarding evidence could not be loaded.',
+        }).failure;
+      }
+    }
+
     if (roadmapReference.sources.length) {
       retrieval.sources = dedupeSources([...roadmapReference.sources, ...retrieval.sources]);
     }
@@ -60,13 +115,41 @@ export class ChatService {
           }
         : {}),
     };
-    const answer = await this.composeAnswer(
-      session,
-      request.message,
-      retrieval.sources,
-      guideNodeIds,
-    );
+    let answer: MaterializedAssistantAnswer;
+    if (pipelineFailure) {
+      await this.recordAiFailureSafely(pipelineFailure, {
+        operation: 'chat',
+        userId: ownerId,
+        requestId,
+        sessionId,
+      });
+      answer = materializeFailedAnswer();
+    } else {
+      try {
+        answer = await this.composeAnswer(
+          session,
+          request.message,
+          retrieval.sources,
+          guideNodeIds,
+        );
+      } catch (error) {
+        const failure = normalizeAiPipelineError(error, {
+          errorName: 'AiProviderRequestError',
+          stage: 'provider_request',
+          retryable: true,
+          sanitizedMessage: 'The assistant provider request failed.',
+        }).failure;
+        await this.recordAiFailureSafely(failure, {
+          operation: 'chat',
+          userId: ownerId,
+          requestId,
+          sessionId,
+        });
+        answer = materializeFailedAnswer();
+      }
+    }
     const answerSources = selectAnswerSources(retrieval.sources, answer.citationSegments);
+    const responseGuideNodeIds = answer.kind === 'answered' ? guideNodeIds : [];
     const assistantMessage: ChatMessage = {
       id: randomUUID(),
       role: 'assistant',
@@ -74,8 +157,10 @@ export class ChatService {
       createdAt: now,
       sources: answerSources,
       citationSegments: answer.citationSegments,
-      guideNodeIds,
-      ...(roadmapReference.reference ? { focusStepIds: [roadmapReference.reference.nodeId] } : {}),
+      guideNodeIds: responseGuideNodeIds,
+      ...(answer.kind === 'answered' && roadmapReference.reference
+        ? { focusStepIds: [roadmapReference.reference.nodeId] }
+        : {}),
       usage: answer.usage,
     };
     const persistedAssistantMessage: ChatMessage = {
@@ -84,7 +169,45 @@ export class ChatService {
     };
     session.chatHistory.push(userMessage, persistedAssistantMessage);
     const savedSession = await this.sessions.save(touchSession(session), ownerId);
-    const resolvedSources = await this.sourceLinks.resolveSources(answerSources, ownerId);
+    let resolvedSources: ResolvedSourceSet;
+    let sourceResolutionFailureRecorded = false;
+    if (answerSources.length === 0) {
+      resolvedSources = { sources: [], status: 'ready' };
+    } else {
+      try {
+        resolvedSources = await this.sourceLinks.resolveSources(answerSources, ownerId);
+      } catch (error) {
+        const failure = normalizeAiPipelineError(error, {
+          errorName: 'AiSourceResolutionError',
+          stage: 'source_resolution',
+          retryable: true,
+          sanitizedMessage: 'Assistant source links could not be resolved.',
+        }).failure;
+        await this.recordAiFailureSafely(failure, {
+          operation: 'chat',
+          userId: ownerId,
+          requestId,
+          sessionId,
+        });
+        sourceResolutionFailureRecorded = true;
+        resolvedSources = { sources: [], status: 'unavailable' as const };
+      }
+    }
+    if (
+      !sourceResolutionFailureRecorded &&
+      resolvedSources.status === 'unavailable' &&
+      answerSources.length > 0
+    ) {
+      await this.recordAiFailureSafely(
+        {
+          errorName: 'AiSourceResolutionError',
+          stage: 'source_resolution',
+          retryable: true,
+          sanitizedMessage: 'Assistant source links could not be resolved.',
+        },
+        { operation: 'chat', userId: ownerId, requestId, sessionId },
+      );
+    }
     const responseAssistantMessage: ChatMessage = {
       ...assistantMessage,
       sources: resolvedSources.sources,
@@ -94,7 +217,7 @@ export class ChatService {
     };
 
     if (answer.usage) {
-      await this.logs.recordAiUsage({
+      await this.recordAiUsageSafely({
         operation: 'chat',
         userId: ownerId,
         sessionId,
@@ -106,7 +229,7 @@ export class ChatService {
       message: responseAssistantMessage,
       session: withAuthorizedResponseMessage(savedSession, responseAssistantMessage),
       sources: resolvedSources.sources,
-      guideNodeIds,
+      guideNodeIds: responseGuideNodeIds,
       focusStepIds: assistantMessage.focusStepIds,
       usage: answer.usage,
     };
@@ -120,17 +243,13 @@ export class ChatService {
     if (!nodeId) return { sources: [] };
 
     if (this.knowledgeMaps) {
-      try {
-        const scopes = await this.knowledgeMaps.accessScopesFor(ownerId);
-        const map = await this.knowledgeMaps.getPublished(scopes);
-        const node = await this.knowledgeMaps.getNodeDetail(map.versionId, nodeId, scopes);
-        return {
-          reference: { nodeId: node.id, title: node.title, summary: node.summary },
-          sources: node.sources,
-        };
-      } catch {
-        return { sources: [] };
-      }
+      const scopes = await this.knowledgeMaps.accessScopesFor(ownerId);
+      const map = await this.knowledgeMaps.getPublished(scopes);
+      const node = await this.knowledgeMaps.getNodeDetail(map.versionId, nodeId, scopes);
+      return {
+        reference: { nodeId: node.id, title: node.title, summary: node.summary },
+        sources: node.sources,
+      };
     }
 
     const node = session.guide.nodes[nodeId];
@@ -144,41 +263,53 @@ export class ChatService {
   private async composeAnswer(
     session: OnboardingSession,
     prompt: string,
-    sources: ChatMessage['sources'] = [],
+    sources: SourceProvenance[] = [],
     guideNodeIds: string[],
-  ): Promise<AnswerResult> {
+  ): Promise<MaterializedAssistantAnswer> {
+    const modelAnswer = await this.answers.answer({
+      prompt,
+      sources,
+      chatHistory: session.chatHistory,
+      guideNodeIds,
+    });
+    return materializeProviderAnswer(modelAnswer, prompt, sources);
+  }
+
+  private async recordAiFailureSafely(
+    failure: AiFailure,
+    context: {
+      operation: 'ask' | 'chat';
+      userId: string;
+      requestId?: string;
+      sessionId?: string;
+    },
+  ): Promise<void> {
     try {
-      const modelAnswer = await this.answers.answer({
-        prompt,
-        sources,
-        chatHistory: session.chatHistory,
-        guideNodeIds,
-      });
-
-      if (modelAnswer) {
-        const citationSegments = modelAnswer.citationSegments
-          ? normalizeCitationSegments(modelAnswer.citationSegments, sources)
-          : undefined;
-        if (modelAnswer.citationSegments && !citationSegments) {
-          return {
-            ...composeFallbackAnswer(prompt, sources, guideNodeIds),
-            usage: modelAnswer.usage,
-          };
-        }
-
-        return {
-          content:
-            citationSegments?.map((segment) => segment.markdown).join('\n\n') ??
-            modelAnswer.content,
-          citationSegments,
-          usage: modelAnswer.usage,
-        };
-      }
-    } catch (error) {
-      console.error(error);
+      await this.logs.recordAiFailure({ ...failure, ...context });
+    } catch {
+      console.error(
+        JSON.stringify({
+          event: 'ai.failure_log.write_failed',
+          errorName: failure.errorName,
+          operation: context.operation,
+        }),
+      );
     }
+  }
 
-    return composeFallbackAnswer(prompt, sources, guideNodeIds);
+  private async recordAiUsageSafely(
+    input: Parameters<LogService['recordAiUsage']>[0],
+  ): Promise<void> {
+    try {
+      await this.logs.recordAiUsage(input);
+    } catch {
+      console.error(
+        JSON.stringify({
+          event: 'ai.usage_log.write_failed',
+          operation: input.operation,
+        }),
+      );
+    }
   }
 }
 
@@ -202,38 +333,6 @@ function unique(values: string[]): string[] {
   return [...new Set(values)];
 }
 
-function selectAnswerSources(
-  sources: SourceProvenance[],
-  citationSegments: CitationSegment[] | undefined,
-): SourceProvenance[] {
-  if (!citationSegments) return sources;
-  const citedSourceIds = new Set(citationSegments.flatMap((segment) => segment.sourceIds));
-  return sources.filter((source) => citedSourceIds.has(source.id));
-}
-
-export function normalizeCitationSegments(
-  segments: CitationSegment[],
-  sources: SourceProvenance[],
-): CitationSegment[] | undefined {
-  if (segments.length === 0) return undefined;
-
-  const allowedSourceIds = new Set(sources.map((source) => source.id));
-  const normalized = segments.map((segment) => ({
-    markdown: segment.markdown.trim(),
-    sourceIds: [...new Set(segment.sourceIds)],
-  }));
-  const invalid = normalized.some(
-    (segment) =>
-      !segment.markdown || segment.sourceIds.some((sourceId) => !allowedSourceIds.has(sourceId)),
-  );
-  if (invalid) return undefined;
-
-  const hasCitation = normalized.some((segment) => segment.sourceIds.length > 0);
-  if (sources.length > 0 && !hasCitation) return undefined;
-
-  return normalized;
-}
-
 function toPersistedSourceReferences(sources: SourceProvenance[]): SourceProvenance[] {
   return sources.map((source) => ({
     id: source.id,
@@ -249,50 +348,6 @@ function toPersistedSourceReferences(sources: SourceProvenance[]): SourceProvena
   }));
 }
 
-function composeFallbackAnswer(
-  prompt: string,
-  sources: ChatMessage['sources'] = [],
-  guideNodeIds: string[],
-): Pick<AnswerResult, 'content' | 'citationSegments'> {
-  const citedSources = sources.slice(0, 3);
-  const sourceSummary = citedSources.map((source) => source.title).join(', ');
-  const guideReference =
-    guideNodeIds.length > 0
-      ? ` I also found ${guideNodeIds.length} related visual guide node(s) for follow-up.`
-      : '';
-  const citationSegments: CitationSegment[] = [
-    {
-      markdown: `Based on the retrieved onboarding sources, here is a starting answer for "${prompt}".`,
-      sourceIds: [],
-    },
-    ...(sourceSummary
-      ? [
-          {
-            markdown: `Grounding sources: ${sourceSummary}.`,
-            sourceIds: citedSources.map((source) => source.id),
-          },
-        ]
-      : [
-          {
-            markdown:
-              'No matching onboarding source was retrieved, so I cannot verify the answer from company material.',
-            sourceIds: [],
-          },
-        ]),
-    {
-      markdown:
-        'If you need a policy-specific answer, add the missing source content or connect the model layer.' +
-        guideReference,
-      sourceIds: [],
-    },
-  ];
-
-  return {
-    content: citationSegments.map((segment) => segment.markdown).join('\n\n'),
-    citationSegments,
-  };
-}
-
 function findRelevantGuideNodeIds(session: OnboardingSession, query: string): string[] {
   const terms = query
     .toLowerCase()
@@ -304,6 +359,28 @@ function findRelevantGuideNodeIds(session: OnboardingSession, query: string): st
     .slice(0, 5)
     .map((node) => node.id);
 }
+
+function emptyRetrieval(query: string): RetrievalContext {
+  return {
+    query,
+    sources: [],
+    knowledgeBaseSources: [],
+    webSources: [],
+  };
+}
+
+function retrievalTraceFailure(retrieval: RetrievalContext): AiFailure | undefined {
+  const failedSteps = retrieval.agent?.steps.filter((step) => step.status === 'failed') ?? [];
+  if (failedSteps.length === 0) return undefined;
+  return {
+    errorName: 'AiRetrievalError',
+    stage: 'retrieval',
+    retryable: true,
+    sanitizedMessage: `${failedSteps.length} authorized retrieval step(s) failed.`,
+  };
+}
+
+export { normalizeCitationSegments };
 
 function nodeMatchesTerms(node: GuideNode, terms: string[]): boolean {
   const haystack = `${node.title} ${node.summary} ${node.detail ?? ''}`.toLowerCase();

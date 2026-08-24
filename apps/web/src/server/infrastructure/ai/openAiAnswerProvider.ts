@@ -1,4 +1,10 @@
 import type { AiUsageStats } from '@onboarding/shared';
+import { z } from 'zod';
+import {
+  AiPipelineError,
+  isAiPipelineError,
+  type AiFailureStage,
+} from '../../core/errors/aiFailure';
 import type {
   AnswerProvider,
   AnswerRequest,
@@ -25,9 +31,14 @@ export interface OpenAiAnswerProviderConfig {
 export class OpenAiAnswerProvider implements AnswerProvider {
   constructor(private readonly config: OpenAiAnswerProviderConfig) {}
 
-  async answer(input: AnswerRequest): Promise<AnswerResult | undefined> {
+  async answer(input: AnswerRequest): Promise<AnswerResult> {
     if (!this.config.apiKey) {
-      return undefined;
+      throw providerError(this.config, {
+        errorName: 'AiProviderConfigurationError',
+        stage: 'provider_configuration',
+        retryable: false,
+        sanitizedMessage: 'The AI provider is not configured.',
+      });
     }
 
     const response = await fetchWithRetries(
@@ -51,6 +62,7 @@ export class OpenAiAnswerProvider implements AnswerProvider {
               content: buildGroundedPrompt(input.prompt, input.sources, input.guideNodeIds ?? []),
             },
           ],
+          text: { format: { type: 'json_object' } },
         }),
       },
       {
@@ -60,28 +72,37 @@ export class OpenAiAnswerProvider implements AnswerProvider {
       this.config.fetch ?? openAiFetch,
     );
 
-    if (!response.ok) {
-      throw new Error(`OpenAI request failed with status ${response.status}`);
-    }
+    if (!response.ok) throw requestStatusError(response.status, this.config);
 
-    const payload = (await response.json()) as OpenAiResponse;
+    const payload = await readResponsePayload(response, this.config);
     const content = extractOutputText(payload);
-    const answer = content ? parseGroundedAnswer(content, input.sources) : undefined;
-
-    if (!answer) {
-      return undefined;
+    if (!content) {
+      throw providerError(this.config, {
+        errorName: 'AiOutputValidationError',
+        stage: 'output_validation',
+        retryable: false,
+        sanitizedMessage: 'The AI provider returned an empty answer.',
+      });
     }
+    const answer = parseGroundedAnswer(content, input.sources, {
+      userPrompt: input.prompt,
+      provider: 'openai',
+      model: this.config.model,
+    });
+    const usage = extractUsageStats(payload, this.config);
 
-    return {
-      ...answer,
-      usage: extractUsageStats(payload, this.config),
-    };
+    return usage ? { ...answer, usage } : answer;
   }
 
-  async generateStructured(
-    input: StructuredOutputRequest,
-  ): Promise<StructuredOutputResult | undefined> {
-    if (!this.config.apiKey) return undefined;
+  async generateStructured(input: StructuredOutputRequest): Promise<StructuredOutputResult> {
+    if (!this.config.apiKey) {
+      throw providerError(this.config, {
+        errorName: 'AiProviderConfigurationError',
+        stage: 'provider_configuration',
+        retryable: false,
+        sanitizedMessage: 'The AI provider is not configured.',
+      });
+    }
     const request = (format: Record<string, unknown>) =>
       fetchWithRetries(
         'https://api.openai.com/v1/responses',
@@ -117,7 +138,11 @@ export class OpenAiAnswerProvider implements AnswerProvider {
 
     // Older compatible models can support JSON mode without supporting strict schemas.
     // Keep generation available while the application validator remains authoritative.
-    if (response.status === 400 && input.responseSchema) {
+    if (
+      response.status === 400 &&
+      input.responseSchema &&
+      (await isUnsupportedSchemaResponse(response))
+    ) {
       console.warn(
         JSON.stringify({
           event: 'ai.structured_output.schema_fallback',
@@ -127,10 +152,30 @@ export class OpenAiAnswerProvider implements AnswerProvider {
       );
       response = await request({ type: 'json_object' });
     }
-    if (!response.ok) throw new Error(`OpenAI request failed with status ${response.status}`);
-    const payload = (await response.json()) as OpenAiResponse;
+    if (!response.ok) throw requestStatusError(response.status, this.config);
+    const payload = await readResponsePayload(response, this.config);
     const content = extractOutputText(payload);
-    return content ? { content, usage: extractUsageStats(payload, this.config) } : undefined;
+    if (!content) {
+      throw providerError(this.config, {
+        errorName: 'AiOutputValidationError',
+        stage: 'output_validation',
+        retryable: false,
+        sanitizedMessage: 'The AI provider returned an empty structured response.',
+      });
+    }
+    const usage = extractUsageStats(payload, this.config);
+    return usage ? { content, usage } : { content };
+  }
+}
+
+async function isUnsupportedSchemaResponse(response: Response): Promise<boolean> {
+  try {
+    const body = (await response.clone().text()).slice(0, 4096);
+    return /(?:(?:unsupported|not supported|does not support).{0,80}(?:json[_ -]?schema|structured outputs?|text\.format|schema)|(?:json[_ -]?schema|structured outputs?|text\.format|schema).{0,80}(?:unsupported|not supported|does not support))/i.test(
+      body,
+    );
+  } catch {
+    return false;
   }
 }
 
@@ -148,13 +193,37 @@ interface OpenAiResponse {
   };
 }
 
+const OpenAiResponseSchema = z
+  .object({
+    output_text: z.string().optional(),
+    output: z
+      .array(
+        z
+          .object({
+            content: z.array(z.object({ text: z.string().optional() }).passthrough()).optional(),
+          })
+          .passthrough(),
+      )
+      .optional(),
+    usage: z
+      .object({
+        input_tokens: z.number().optional(),
+        output_tokens: z.number().optional(),
+        total_tokens: z.number().optional(),
+      })
+      .passthrough()
+      .optional()
+      .catch(undefined),
+  })
+  .passthrough();
+
 async function fetchWithRetries(
   url: string,
   init: RequestInit,
   options: { timeoutMs: number; maxRetries: number },
   fetchImpl: typeof openAiFetch,
 ): Promise<Response> {
-  let lastError: unknown;
+  let lastError: AiPipelineError | undefined;
 
   for (let attempt = 0; attempt <= options.maxRetries; attempt += 1) {
     const controller = new AbortController();
@@ -165,11 +234,37 @@ async function fetchWithRetries(
       if (response.ok || !isRetryableStatus(response.status) || attempt === options.maxRetries) {
         return response;
       }
-      lastError = new Error(`OpenAI retryable status ${response.status}`);
+      lastError = requestStatusError(response.status, {
+        model: extractRequestModel(init),
+        timeoutMs: options.timeoutMs,
+        maxRetries: options.maxRetries,
+      });
     } catch (error) {
-      lastError = error;
+      lastError = isAiPipelineError(error)
+        ? error
+        : providerError(
+            {
+              model: extractRequestModel(init),
+              timeoutMs: options.timeoutMs,
+              maxRetries: options.maxRetries,
+            },
+            controller.signal.aborted || isAbortError(error)
+              ? {
+                  errorName: 'AiProviderTimeoutError',
+                  stage: 'provider_timeout',
+                  retryable: true,
+                  sanitizedMessage: 'The AI provider request timed out.',
+                }
+              : {
+                  errorName: 'AiProviderRequestError',
+                  stage: 'provider_request',
+                  retryable: true,
+                  sanitizedMessage: 'The AI provider request failed.',
+                },
+            error,
+          );
       if (attempt === options.maxRetries) {
-        throw error;
+        throw lastError;
       }
     } finally {
       clearTimeout(timeout);
@@ -178,7 +273,22 @@ async function fetchWithRetries(
     await delay(250 * 2 ** attempt);
   }
 
-  throw lastError instanceof Error ? lastError : new Error('OpenAI request failed');
+  throw (
+    lastError ??
+    providerError(
+      {
+        model: extractRequestModel(init),
+        timeoutMs: options.timeoutMs,
+        maxRetries: options.maxRetries,
+      },
+      {
+        errorName: 'AiProviderRequestError',
+        stage: 'provider_request',
+        retryable: true,
+        sanitizedMessage: 'The AI provider request failed.',
+      },
+    )
+  );
 }
 
 function isRetryableStatus(status: number): boolean {
@@ -187,6 +297,86 @@ function isRetryableStatus(status: number): boolean {
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function readResponsePayload(
+  response: Response,
+  config: Pick<OpenAiAnswerProviderConfig, 'model' | 'timeoutMs' | 'maxRetries'>,
+): Promise<OpenAiResponse> {
+  try {
+    const decoded = await response.json();
+    const parsed = OpenAiResponseSchema.safeParse(decoded);
+    if (!parsed.success) {
+      throw providerError(config, {
+        errorName: 'AiOutputValidationError',
+        stage: 'output_validation',
+        retryable: false,
+        sanitizedMessage: 'The AI provider response did not match the expected envelope.',
+      });
+    }
+    return parsed.data;
+  } catch (error) {
+    if (isAiPipelineError(error)) throw error;
+    throw providerError(
+      config,
+      {
+        errorName: 'AiOutputParseError',
+        stage: 'output_parse',
+        retryable: false,
+        sanitizedMessage: 'The AI provider response was not valid JSON.',
+      },
+      error,
+    );
+  }
+}
+
+function requestStatusError(
+  status: number,
+  config: Pick<OpenAiAnswerProviderConfig, 'model' | 'timeoutMs' | 'maxRetries'>,
+): AiPipelineError {
+  if (status === 408) {
+    return providerError(config, {
+      errorName: 'AiProviderTimeoutError',
+      stage: 'provider_timeout',
+      retryable: true,
+      sanitizedMessage: 'The AI provider request timed out.',
+    });
+  }
+  return providerError(config, {
+    errorName: 'AiProviderRequestError',
+    stage: 'provider_request',
+    retryable: isRetryableStatus(status),
+    sanitizedMessage: 'The AI provider request was rejected.',
+  });
+}
+
+function providerError(
+  config: Pick<OpenAiAnswerProviderConfig, 'model' | 'timeoutMs' | 'maxRetries'>,
+  failure: {
+    errorName: string;
+    stage: AiFailureStage;
+    retryable: boolean;
+    sanitizedMessage: string;
+  },
+  cause?: unknown,
+): AiPipelineError {
+  return new AiPipelineError(
+    { ...failure, provider: 'openai', model: config.model },
+    cause === undefined ? undefined : { cause },
+  );
+}
+
+function extractRequestModel(init: RequestInit): string {
+  try {
+    const body = JSON.parse(String(init.body)) as { model?: unknown };
+    return typeof body.model === 'string' ? body.model : 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof Error && error.name === 'AbortError';
 }
 
 function extractOutputText(payload: OpenAiResponse): string | undefined {

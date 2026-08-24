@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { ASSISTANT_FAILURE_RESPONSE } from '../../../lib/assistantResponsePolicy';
+import { AiPipelineError } from '../../core/errors/aiFailure';
 import type { AnswerProvider } from '../../core/ports/answerProvider';
+import { NoopLogService, type AiFailureLogInput, type AiUsageLogInput } from '../../logService';
 import type { RagRetriever } from '../rag/rag.service';
 import { InMemorySessionRepository } from '../../sessionRepository';
+import type { SourceLinkResolver } from '../../sourceLinkService';
 import { ChatService, normalizeCitationSegments } from './chat.service';
 
 void test('normalizes structured citations only when every source ID was retrieved', () => {
@@ -75,6 +79,7 @@ void test('chat persists an explicit roadmap node reference and uses its evidenc
     answer: async ({ sources }) => {
       answerSourceIds = sources.map((source) => source.id);
       return {
+        kind: 'answered',
         content: 'Use the referenced roadmap evidence.',
         citationSegments: [
           { markdown: 'Use the referenced roadmap evidence.', sourceIds: ['source-access'] },
@@ -121,3 +126,215 @@ void test('chat persists an explicit roadmap node reference and uses its evidenc
     { markdown: 'Use the referenced roadmap evidence.', sourceIds: ['source-access'] },
   ]);
 });
+
+void test('chat returns application-owned unsupported copy without retrieval narration', async () => {
+  const { response } = await runChat({
+    answers: { answer: async () => ({ kind: 'unsupported', subject: 'information' }) },
+    message: 'What is the private acquisition policy?',
+  });
+
+  assert.equal(response.message.content, "Sorry, we don't have that information.");
+  assert.deepEqual(response.message.citationSegments, []);
+  assert.deepEqual(response.sources, []);
+  assert.doesNotMatch(
+    response.message.content,
+    /acquisition|retriev|source|context|model|provider/i,
+  );
+});
+
+void test('chat does not resolve or show unavailable sources for an unsupported answer', async () => {
+  let resolverCalls = 0;
+  const { response } = await runChat({
+    answers: { answer: async () => ({ kind: 'unsupported', subject: 'information' }) },
+    sourceLinks: {
+      resolveSources: async () => {
+        resolverCalls += 1;
+        throw new Error('source resolver should not run');
+      },
+      hydrateSession: async (session) => session,
+    },
+  });
+
+  assert.equal(resolverCalls, 0);
+  assert.deepEqual(response.sources, []);
+  assert.equal(response.message.sourceLinkStatus, undefined);
+});
+
+void test('chat hides a named provider failure and records trusted correlation fields', async () => {
+  const logs = new CapturingLogService();
+  const { response, session } = await runChat({
+    logs,
+    answers: {
+      answer: async () => {
+        throw new AiPipelineError({
+          errorName: 'AiProviderTimeoutError',
+          stage: 'provider_timeout',
+          provider: 'test-provider',
+          retryable: true,
+          sanitizedMessage: 'Provider status and internal detail.',
+        });
+      },
+    },
+  });
+
+  assert.equal(response.message.content, ASSISTANT_FAILURE_RESPONSE);
+  assert.doesNotMatch(
+    response.message.content,
+    /AiProviderTimeoutError|test-provider|internal detail|status|request-123/i,
+  );
+  assert.deepEqual(response.sources, []);
+  assert.deepEqual(response.message.citationSegments, []);
+  assert.equal(logs.failures.length, 1);
+  assert.deepEqual(logs.failures[0], {
+    errorName: 'AiProviderTimeoutError',
+    stage: 'provider_timeout',
+    provider: 'test-provider',
+    retryable: true,
+    sanitizedMessage: 'Provider status and internal detail.',
+    operation: 'chat',
+    userId: 'trusted-user',
+    requestId: 'request-123',
+    sessionId: session.id,
+  });
+});
+
+void test('chat treats invalid citations as a private validation failure', async () => {
+  const logs = new CapturingLogService();
+  const { response } = await runChat({
+    logs,
+    rag: ragWithSources([{ id: 'authorized', title: 'Authorized', excerpt: 'Approved evidence.' }]),
+    answers: {
+      answer: async () => ({
+        kind: 'answered',
+        content: 'Use the policy.',
+        citationSegments: [{ markdown: 'Use the policy.', sourceIds: ['not-authorized'] }],
+      }),
+    },
+  });
+
+  assert.equal(response.message.content, ASSISTANT_FAILURE_RESPONSE);
+  assert.equal(logs.failures[0]?.errorName, 'AiCitationValidationError');
+  assert.equal(logs.failures[0]?.userId, 'trusted-user');
+});
+
+void test('chat contains retrieval exceptions before they reach the client', async () => {
+  const logs = new CapturingLogService();
+  let answerCalled = false;
+  const { response } = await runChat({
+    logs,
+    rag: {
+      retrieve: async () => {
+        throw new Error('database host and retrieval stack');
+      },
+    },
+    answers: {
+      answer: async () => {
+        answerCalled = true;
+        return { kind: 'unsupported', subject: 'unknown' };
+      },
+    },
+  });
+
+  assert.equal(answerCalled, false);
+  assert.equal(response.message.content, ASSISTANT_FAILURE_RESPONSE);
+  assert.doesNotMatch(response.message.content, /database|retrieval|stack/i);
+  assert.equal(logs.failures[0]?.errorName, 'AiRetrievalError');
+  assert.equal(logs.failures[0]?.stage, 'retrieval');
+});
+
+void test('chat returns a valid answer even when usage logging fails', async () => {
+  const logs = new CapturingLogService();
+  logs.throwOnUsage = true;
+  const { response } = await runChat({
+    logs,
+    answers: {
+      answer: async () => ({
+        kind: 'answered',
+        content: 'Open the IT portal.',
+        citationSegments: [{ markdown: 'Open the IT portal.', sourceIds: [] }],
+        usage: {
+          model: 'test-model',
+          inputTokens: 5,
+          outputTokens: 4,
+          totalTokens: 9,
+        },
+      }),
+    },
+  });
+
+  assert.equal(response.message.content, 'Open the IT portal.');
+});
+
+void test('chat returns one safe response when failure logging also fails', async () => {
+  const logs = new CapturingLogService();
+  logs.throwOnFailure = true;
+  const { response } = await runChat({
+    logs,
+    answers: {
+      answer: async () => {
+        throw new Error('provider stack and secret diagnostic');
+      },
+    },
+  });
+
+  assert.equal(response.message.content, ASSISTANT_FAILURE_RESPONSE);
+  assert.doesNotMatch(response.message.content, /provider|stack|secret|diagnostic/i);
+  assert.equal(
+    response.session?.chatHistory.filter((message) => message.role === 'assistant').length,
+    1,
+  );
+});
+
+class CapturingLogService extends NoopLogService {
+  readonly failures: AiFailureLogInput[] = [];
+  readonly usage: AiUsageLogInput[] = [];
+  throwOnFailure = false;
+  throwOnUsage = false;
+
+  override async recordAiFailure(input: AiFailureLogInput): Promise<void> {
+    if (this.throwOnFailure) throw new Error('private failure log path');
+    this.failures.push(input);
+  }
+
+  override async recordAiUsage(input: AiUsageLogInput): Promise<void> {
+    if (this.throwOnUsage) throw new Error('private log path');
+    this.usage.push(input);
+  }
+}
+
+async function runChat({
+  answers,
+  logs = new CapturingLogService(),
+  message = 'How do I request access?',
+  rag = ragWithSources([]),
+  sourceLinks,
+}: {
+  answers: AnswerProvider;
+  logs?: CapturingLogService;
+  message?: string;
+  rag?: RagRetriever;
+  sourceLinks?: SourceLinkResolver;
+}) {
+  const sessions = new InMemorySessionRepository();
+  const session = await sessions.create({ title: 'Safe response test' }, 'trusted-user');
+  const response = await new ChatService(sessions, rag, answers, logs, undefined, sourceLinks).chat(
+    session.id,
+    { sessionId: session.id, message, webSearchEnabled: false },
+    'trusted-user',
+    'request-123',
+  );
+  return { response, session, sessions };
+}
+
+function ragWithSources(
+  sources: Awaited<ReturnType<RagRetriever['retrieve']>>['sources'],
+): RagRetriever {
+  return {
+    retrieve: async (query) => ({
+      query,
+      sources,
+      knowledgeBaseSources: sources,
+      webSources: [],
+    }),
+  };
+}

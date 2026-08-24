@@ -10,14 +10,16 @@ import type {
   GenerateGuideRootResponse,
   GetSessionResponse,
 } from '@onboarding/shared';
+import { ASSISTANT_FAILURE_RESPONSE } from '../lib/assistantResponsePolicy';
 import { resetAppContainerForTests } from '../server/bootstrap/appContainer';
 
-void test('Next API handlers create sessions, generate guides, chat, and expose logs', async () => {
+void test('Next API handlers create sessions, generate guides, chat safely, and restrict logs', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'onboarding-next-api-'));
   process.env.AUTH_DISABLED = 'true';
   delete process.env.DATABASE_URL;
   process.env.SESSION_STORE_PATH = join(directory, 'sessions.json');
   process.env.LOG_STORE_PATH = join(directory, 'events.jsonl');
+  process.env.AI_PROVIDER = 'openai';
   process.env.OPENAI_API_KEY = '';
   process.env.RAG_SEED_KNOWLEDGE_ENABLED = 'true';
   resetAppContainerForTests();
@@ -26,7 +28,6 @@ void test('Next API handlers create sessions, generate guides, chat, and expose 
   const guideRootRoute = await import('./api/sessions/[sessionId]/guide/root/route');
   const chatRoute = await import('./api/sessions/[sessionId]/chat/route');
   const sessionRoute = await import('./api/sessions/[sessionId]/route');
-  const sourceRoute = await import('./api/sources/[sourceId]/route');
   const onboardingRoute = await import('./api/onboarding/route');
   const onboardingTaskRoute = await import('./api/onboarding/tasks/[taskId]/route');
   const onboardingNoticeRoute = await import('./api/onboarding/notices/[noticeId]/route');
@@ -47,7 +48,8 @@ void test('Next API handlers create sessions, generate guides, chat, and expose 
     (await import('./api/sessions/[sessionId]/onboarding/history/route')).GET,
   ];
   const ragWorkflowRoute = await import('./api/sessions/[sessionId]/rag-workflows/route');
-  const logsRoute = await import('./api/logs/recent/route');
+  const recentLogsRoute = await import('./api/logs/recent/route');
+  const logSummaryRoute = await import('./api/logs/summary/route');
   const meRoute = await import('./api/auth/me/route');
 
   const meResponse = await meRoute.GET(
@@ -191,9 +193,8 @@ void test('Next API handlers create sessions, generate guides, chat, and expose 
   assert.equal(chatResponse.status, 200);
   const chat = (await chatResponse.json()) as ChatResponse;
   assert.equal(chat.message.role, 'assistant');
-  assert.match(chat.message.content, /onboarding|first week/i);
-  const source = chat.message.sources?.[0];
-  assert.ok(source?.href);
+  assert.equal(chat.message.content, ASSISTANT_FAILURE_RESPONSE);
+  assert.deepEqual(chat.message.sources ?? [], []);
 
   const reloadedResponse = await sessionRoute.GET(
     new NextRequest(`http://localhost/api/sessions/${created.session.id}`, {
@@ -203,19 +204,8 @@ void test('Next API handlers create sessions, generate guides, chat, and expose 
   );
   assert.equal(reloadedResponse.status, 200);
   const reloaded = (await reloadedResponse.json()) as GetSessionResponse;
-  assert.equal(reloaded.chatHistory.at(-1)?.sources?.[0]?.href, source?.href);
-
-  if (source?.href?.startsWith('/api/sources/')) {
-    const sourceResponse = await sourceRoute.GET(
-      new NextRequest(`http://localhost${source.href}`, {
-        headers: { 'x-user-id': 'api-test-user' },
-      }),
-      { params: Promise.resolve({ sourceId: source.id }) },
-    );
-    assert.equal(sourceResponse.status, 200);
-    assert.match(sourceResponse.headers.get('content-type') ?? '', /text\/html/);
-    assert.doesNotMatch(await sourceResponse.text(), /kb:\/\//);
-  }
+  assert.equal(reloaded.chatHistory.at(-1)?.content, ASSISTANT_FAILURE_RESPONSE);
+  assert.deepEqual(reloaded.chatHistory.at(-1)?.sources ?? [], []);
 
   const disabledWorkflowResponse = await ragWorkflowRoute.POST(
     jsonRequest(`http://localhost/api/sessions/${created.session.id}/rag-workflows`, {
@@ -230,13 +220,34 @@ void test('Next API handlers create sessions, generate guides, chat, and expose 
     'Mastra RAG workflows are not enabled.',
   );
 
-  const logsResponse = await logsRoute.GET(
+  const memberRecentLogsResponse = await recentLogsRoute.GET(
     new NextRequest('http://localhost/api/logs/recent?limit=10', {
-      headers: { 'x-user-id': 'api-test-user' },
+      headers: { 'x-user-id': 'api-test-user', 'x-user-role': 'user' },
+    }),
+  );
+  assert.equal(memberRecentLogsResponse.status, 403);
+
+  const memberLogSummaryResponse = await logSummaryRoute.GET(
+    new NextRequest('http://localhost/api/logs/summary', {
+      headers: { 'x-user-id': 'api-test-user', 'x-user-role': 'user' },
+    }),
+  );
+  assert.equal(memberLogSummaryResponse.status, 403);
+
+  const logsResponse = await recentLogsRoute.GET(
+    new NextRequest('http://localhost/api/logs/recent?limit=10', {
+      headers: { 'x-user-id': 'api-admin', 'x-user-role': 'admin' },
     }),
   );
   assert.equal(logsResponse.status, 200);
   assert.ok(((await logsResponse.json()) as { events: unknown[] }).events.length >= 3);
+
+  const logSummaryResponse = await logSummaryRoute.GET(
+    new NextRequest('http://localhost/api/logs/summary', {
+      headers: { 'x-user-id': 'api-admin', 'x-user-role': 'admin' },
+    }),
+  );
+  assert.equal(logSummaryResponse.status, 200);
 });
 
 void test('protected API handlers reject unauthenticated requests when account auth is enabled', async () => {

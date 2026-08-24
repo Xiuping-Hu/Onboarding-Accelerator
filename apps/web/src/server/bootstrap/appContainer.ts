@@ -122,7 +122,7 @@ export function createAppContainer() {
   const ragWorkflowRepository = prisma
     ? new PrismaRagWorkflowRepository(prisma)
     : new InMemoryRagWorkflowRepository();
-  const ragWorkflowTools = createWorkflowToolRegistry({ rag, answers, knowledgeMaps });
+  const ragWorkflowTools = createWorkflowToolRegistry({ rag, answers, logs, knowledgeMaps });
   const ragWorkflowRuntime = config.mastraRagWorkflowEnabled
     ? createRagWorkflowRuntime({
         config,
@@ -131,6 +131,7 @@ export function createAppContainer() {
           sessions,
           rag,
           tools: ragWorkflowTools,
+          logs,
           refreshAuthorization: async (actor) => {
             const currentUser = users ? await users.findById(actor.actorId) : undefined;
             if (users && (!currentUser || !currentUser.isActive)) {

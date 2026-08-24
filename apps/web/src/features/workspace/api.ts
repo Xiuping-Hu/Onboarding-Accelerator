@@ -13,8 +13,6 @@ import type {
   GuideStep,
   KnowledgeSource,
   ListSessionsResponse,
-  LogEventsResponse,
-  LogSummaryResponse,
   TransitionOnboardingTaskRequest,
   TransitionOnboardingTaskResponse,
   WorkspaceOnboardingState,
@@ -233,14 +231,4 @@ export async function acknowledgeRoadmapNotice(noticeId: string): Promise<void> 
     method: 'PATCH',
     body: JSON.stringify({ read: true }),
   });
-}
-
-export async function getLogSummary(): Promise<LogSummaryResponse> {
-  return requestJson<LogSummaryResponse>('/api/logs/summary');
-}
-
-export async function getRecentLogs(limit = 10): Promise<LogEventsResponse> {
-  return requestJson<LogEventsResponse>(
-    `/api/logs/recent?limit=${encodeURIComponent(String(limit))}`,
-  );
 }

@@ -11,7 +11,7 @@ void test('repairs an invalid roadmap once and validates domain dependencies', a
   let responseSchema: Record<string, unknown> | undefined;
   const answers: AnswerProvider = {
     async answer() {
-      return undefined;
+      return { kind: 'unsupported', subject: 'unknown' };
     },
     async generateStructured(input) {
       calls += 1;
@@ -80,7 +80,7 @@ void test('repairs an invalid roadmap once and validates domain dependencies', a
 void test('accepts null placeholders for optional structured-output fields', async () => {
   const answers: AnswerProvider = {
     async answer() {
-      return undefined;
+      return { kind: 'unsupported', subject: 'unknown' };
     },
     async generateStructured() {
       return {
@@ -129,7 +129,7 @@ void test('accepts null placeholders for optional structured-output fields', asy
 void test('rejects source references outside the authorized retrieval result', async () => {
   const answers: AnswerProvider = {
     async answer() {
-      return undefined;
+      return { kind: 'unsupported', subject: 'unknown' };
     },
     async generateStructured() {
       return {
@@ -158,7 +158,7 @@ void test('marks retrieved prompt instructions as untrusted and never grants wri
   let prompt = '';
   const answers: AnswerProvider = {
     async answer() {
-      return undefined;
+      return { kind: 'unsupported', subject: 'unknown' };
     },
     async generateStructured(input) {
       system = input.system;

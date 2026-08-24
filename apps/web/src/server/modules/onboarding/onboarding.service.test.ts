@@ -246,7 +246,7 @@ void test('generates and applies a bounded AI roadmap proposal', async () => {
   const repository = new InMemoryOnboardingRepository();
   const answers: AnswerProvider = {
     async answer() {
-      return undefined;
+      return { kind: 'unsupported', subject: 'unknown' };
     },
     async generateStructured(input) {
       if (input.prompt.includes('Propose typed operations')) {
@@ -401,7 +401,7 @@ void test('generates into a legacy empty active roadmap without replacing its pl
   const repository = new InMemoryOnboardingRepository();
   const answers: AnswerProvider = {
     async answer() {
-      return undefined;
+      return { kind: 'unsupported', subject: 'unknown' };
     },
     async generateStructured() {
       return {

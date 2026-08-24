@@ -1,6 +1,10 @@
 import type { AnswerProvider } from '../../core/ports/answerProvider';
+import { ASSISTANT_FAILURE_RESPONSE } from '../../../lib/assistantResponsePolicy';
+import { normalizeAiPipelineError, type AiFailure } from '../../core/errors/aiFailure';
+import type { LogService } from '../../logService';
 import type { KnowledgeMapService } from '../knowledge-maps/knowledgeMap.application.service';
-import type { RagRetriever } from '../rag/rag.service';
+import type { RagRetriever, RetrievalContext } from '../rag/rag.service';
+import { materializeProviderAnswer, selectAnswerSources } from '../assistant/assistantResponse';
 import { z } from 'zod';
 
 export type WorkflowFailureClass =
@@ -15,6 +19,8 @@ export interface AuthorizedToolContext {
   runId: string;
   sessionId: string;
   actorId: string;
+  requestId: string;
+  attempt: number;
   actorRole: 'user' | 'admin';
   accessScopes: string[];
   webSearchEnabled: boolean;
@@ -127,6 +133,7 @@ export class WorkflowToolError extends Error {
     readonly failureClass: WorkflowFailureClass,
     readonly code: string,
     safeMessage: string,
+    readonly aiFailure?: AiFailure,
   ) {
     super(safeMessage);
     this.name = 'WorkflowToolError';
@@ -136,6 +143,7 @@ export class WorkflowToolError extends Error {
 interface ToolRegistryDependencies {
   rag: RagRetriever;
   answers: AnswerProvider;
+  logs: LogService;
   knowledgeMaps?: KnowledgeMapService;
 }
 
@@ -172,43 +180,58 @@ export function createWorkflowToolRegistry(
     idempotency: 'not_applicable',
     timeoutMs: 30_000,
     execute: async ({ query }, context) => {
-      const retrieval = await dependencies.rag.retrieve(query, {
-        webSearchEnabled: context.webSearchEnabled,
-        allowedAccessScopes: context.accessScopes,
-      });
-      if (!retrieval.sources.length) {
-        throw new WorkflowToolError(
-          'context_gap',
-          'authorized_evidence_missing',
-          'No current authorized evidence was found for the request.',
-        );
+      let retrieval;
+      try {
+        retrieval = await dependencies.rag.retrieve(query, {
+          webSearchEnabled: context.webSearchEnabled,
+          allowedAccessScopes: context.accessScopes,
+        });
+      } catch (error) {
+        const failure = normalizeAiPipelineError(error, {
+          errorName: 'AiRetrievalError',
+          stage: 'retrieval',
+          retryable: true,
+          sanitizedMessage: 'Authorized onboarding retrieval failed.',
+        }).failure;
+        throw assistantUnavailableError(failure);
+      }
+
+      const partialRetrievalFailure = retrievalTraceFailure(retrieval);
+      if (partialRetrievalFailure) {
+        if (!retrieval.sources.length) throw assistantUnavailableError(partialRetrievalFailure);
+        if (context.attempt === 0) {
+          await recordAiFailureSafely(dependencies.logs, partialRetrievalFailure, context);
+        }
       }
 
       try {
-        const answer = await dependencies.answers.answer({
+        const providerAnswer = await dependencies.answers.answer({
           prompt: query,
           sources: retrieval.sources,
         });
+        const answer = materializeProviderAnswer(providerAnswer, query, retrieval.sources);
+        if (answer.kind === 'unsupported') {
+          return { summary: answer.content, evidenceRefs: [] };
+        }
         return {
-          summary:
-            answer?.content ??
-            `Grounding sources: ${retrieval.sources
-              .slice(0, 3)
-              .map((source) => source.title)
-              .join(', ')}.`,
-          evidenceRefs: retrieval.sources.map((source) => source.id),
+          summary: answer.content,
+          evidenceRefs: selectAnswerSources(retrieval.sources, answer.citationSegments).map(
+            (source) => source.id,
+          ),
         };
       } catch (error) {
-        throw new WorkflowToolError(
-          'transient',
-          'answer_provider_failed',
-          error instanceof Error ? error.message : 'The answer provider failed.',
-        );
+        const failure = normalizeAiPipelineError(error, {
+          errorName: 'AiProviderRequestError',
+          stage: 'provider_request',
+          retryable: true,
+          sanitizedMessage: 'The assistant provider request failed.',
+        }).failure;
+        throw assistantUnavailableError(failure);
       }
     },
     verify: async (output) => ({
-      valid: Boolean(output.summary.trim()) && output.evidenceRefs.length > 0,
-      safeMessage: 'The grounded answer was empty or had no evidence.',
+      valid: Boolean(output.summary.trim()),
+      safeMessage: ASSISTANT_FAILURE_RESPONSE,
     }),
   };
 
@@ -262,6 +285,50 @@ export function createWorkflowToolRegistry(
   return new WorkflowToolRegistry([groundedAnswer, knowledgeMapSearch]);
 }
 
+function assistantUnavailableError(failure: AiFailure): WorkflowToolError {
+  return new WorkflowToolError(
+    'transient',
+    'assistant_temporarily_unavailable',
+    ASSISTANT_FAILURE_RESPONSE,
+    failure,
+  );
+}
+
+function retrievalTraceFailure(retrieval: RetrievalContext): AiFailure | undefined {
+  const failedSteps = retrieval.agent?.steps.filter((step) => step.status === 'failed') ?? [];
+  if (failedSteps.length === 0) return undefined;
+  return {
+    errorName: 'AiRetrievalError',
+    stage: 'retrieval',
+    retryable: true,
+    sanitizedMessage: `${failedSteps.length} authorized retrieval step(s) failed.`,
+  };
+}
+
+async function recordAiFailureSafely(
+  logs: LogService,
+  failure: AiFailure,
+  context: AuthorizedToolContext,
+): Promise<void> {
+  try {
+    await logs.recordAiFailure({
+      ...failure,
+      operation: 'chat',
+      userId: context.actorId,
+      requestId: context.requestId,
+      sessionId: context.sessionId,
+    });
+  } catch {
+    console.error(
+      JSON.stringify({
+        event: 'ai.failure_log.write_failed',
+        errorName: failure.errorName,
+        operation: 'chat',
+      }),
+    );
+  }
+}
+
 function withTimeout<T>(promise: Promise<T>, timeoutMs: number, toolId: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(
@@ -269,8 +336,16 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, toolId: string):
         reject(
           new WorkflowToolError(
             'transient',
-            'tool_timeout',
-            `Tool ${toolId} exceeded its execution timeout.`,
+            'assistant_temporarily_unavailable',
+            ASSISTANT_FAILURE_RESPONSE,
+            toolId === 'grounded-answer'
+              ? {
+                  errorName: 'AiWorkflowTimeoutError',
+                  stage: 'provider_timeout',
+                  retryable: true,
+                  sanitizedMessage: 'The assistant workflow step timed out.',
+                }
+              : undefined,
           ),
         ),
       timeoutMs,

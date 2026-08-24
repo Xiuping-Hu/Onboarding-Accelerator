@@ -115,7 +115,7 @@ export function refineInput(
   if (ambiguousPronounPattern.test(canonicalRequest) && !entity && !clarification) {
     missingFields.push('referenced_entity');
   }
-  if (significantTerms(canonicalRequest).length < 2) {
+  if (significantTerms(canonicalRequest).length < 2 && !isGreeting(canonicalRequest)) {
     missingFields.push('requested_outcome');
   }
 
@@ -161,6 +161,10 @@ function significantTerms(value: string): string[] {
     .toLowerCase()
     .split(/[^\p{L}\p{N}]+/u)
     .filter((term) => term.length > 2 && !['the', 'this', 'that', 'what', 'how'].includes(term));
+}
+
+function isGreeting(value: string): boolean {
+  return /^(?:hello|hi|hey|good (?:morning|afternoon|evening))[!.]?$/i.test(value.trim());
 }
 
 function normalizeWhitespace(value: string): string {

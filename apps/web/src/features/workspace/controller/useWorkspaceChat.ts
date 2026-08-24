@@ -6,8 +6,8 @@ import type {
   KnowledgeSource,
   OnboardingSession,
 } from '@onboarding/shared';
+import { ASSISTANT_FAILURE_RESPONSE } from '@/lib/assistantResponsePolicy';
 import { sendChat } from '../api';
-import { formatWorkspaceError } from './useWorkspaceSessions';
 import type { WorkspaceSessionAction, WorkspaceSessionState } from './workspaceSessionReducer';
 
 export function useWorkspaceChat({
@@ -71,17 +71,14 @@ export function useWorkspaceChat({
       }
       mergeChatSources(response.sources, sessionId);
       focusFromChat(response.focusStepIds, sessionId);
-    } catch (error) {
+    } catch {
       dispatch({
         type: 'message-appended',
         sessionId,
         message: {
           id: `assistant-error-${Date.now()}`,
           role: 'assistant',
-          content: formatWorkspaceError(
-            error,
-            "I couldn't complete that request. Please try again.",
-          ),
+          content: ASSISTANT_FAILURE_RESPONSE,
           createdAt: new Date().toISOString(),
         },
       });

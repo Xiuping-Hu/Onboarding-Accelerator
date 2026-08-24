@@ -1,7 +1,14 @@
 import type { AskResponse } from '@onboarding/shared';
 import type { LogService } from '../../logService';
 import type { AnswerProvider } from '../../core/ports/answerProvider';
-import type { RagRetriever } from '../rag/rag.service';
+import { normalizeAiPipelineError, type AiFailure } from '../../core/errors/aiFailure';
+import type { RagRetriever, RetrievalContext } from '../rag/rag.service';
+import {
+  materializeFailedAnswer,
+  materializeProviderAnswer,
+  selectAnswerSources,
+  type MaterializedAssistantAnswer,
+} from '../assistant/assistantResponse';
 import type { AskBody } from './ask.dto';
 
 export class AskService {
@@ -11,44 +18,116 @@ export class AskService {
     private readonly logs: LogService,
   ) {}
 
-  async ask(input: AskBody, userId: string): Promise<AskResponse> {
-    const retrieval = await this.rag.retrieve(input.question, {
-      webSearchEnabled: input.webSearchEnabled ?? false,
-    });
-    const sources = retrieval.sources;
-    const sourceTitles = sources.map((source) => source.title).join(', ');
-
+  async ask(input: AskBody, userId: string, requestId?: string): Promise<AskResponse> {
+    let retrieval: RetrievalContext;
     try {
-      const answer = await this.answers.answer({ prompt: input.question, sources });
-
-      if (answer) {
-        if (answer.usage) {
-          await this.logs.recordAiUsage({
-            operation: 'ask',
-            userId,
-            sessionId: input.conversationId,
-            usage: answer.usage,
-          });
-        }
-
-        return {
-          answer: answer.content,
-          sources,
-          citationSegments: answer.citationSegments,
-          usage: answer.usage,
-        };
-      }
+      retrieval = await this.rag.retrieve(input.question, {
+        webSearchEnabled: input.webSearchEnabled ?? false,
+      });
     } catch (error) {
-      console.error(error);
+      const failure = normalizeAiPipelineError(error, {
+        errorName: 'AiRetrievalError',
+        stage: 'retrieval',
+        retryable: true,
+        sanitizedMessage: 'Authorized onboarding retrieval failed.',
+      }).failure;
+      await this.recordAiFailureSafely(failure, input, userId, requestId);
+      return toAskResponse(materializeFailedAnswer(), []);
     }
 
-    return {
-      answer:
-        `I found retrieved onboarding context for: "${input.question}". ` +
-        (sourceTitles
-          ? `Grounding sources: ${sourceTitles}.`
-          : 'No source content matched this question, so I cannot verify a company-specific answer.'),
-      sources,
-    };
+    const partialRetrievalFailure = retrievalTraceFailure(retrieval);
+    if (partialRetrievalFailure) {
+      await this.recordAiFailureSafely(partialRetrievalFailure, input, userId, requestId);
+      if (retrieval.sources.length === 0) {
+        return toAskResponse(materializeFailedAnswer(), []);
+      }
+    }
+
+    let answer: MaterializedAssistantAnswer;
+    try {
+      const providerAnswer = await this.answers.answer({
+        prompt: input.question,
+        sources: retrieval.sources,
+      });
+      answer = materializeProviderAnswer(providerAnswer, input.question, retrieval.sources);
+    } catch (error) {
+      const failure = normalizeAiPipelineError(error, {
+        errorName: 'AiProviderRequestError',
+        stage: 'provider_request',
+        retryable: true,
+        sanitizedMessage: 'The assistant provider request failed.',
+      }).failure;
+      await this.recordAiFailureSafely(failure, input, userId, requestId);
+      answer = materializeFailedAnswer();
+    }
+
+    if (answer.usage) {
+      await this.recordAiUsageSafely({
+        operation: 'ask',
+        userId,
+        sessionId: input.conversationId,
+        usage: answer.usage,
+      });
+    }
+
+    return toAskResponse(answer, retrieval.sources);
   }
+
+  private async recordAiFailureSafely(
+    failure: AiFailure,
+    input: AskBody,
+    userId: string,
+    requestId: string | undefined,
+  ): Promise<void> {
+    try {
+      await this.logs.recordAiFailure({
+        ...failure,
+        operation: 'ask',
+        userId,
+        requestId,
+        sessionId: input.conversationId,
+      });
+    } catch {
+      console.error(
+        JSON.stringify({
+          event: 'ai.failure_log.write_failed',
+          errorName: failure.errorName,
+          operation: 'ask',
+        }),
+      );
+    }
+  }
+
+  private async recordAiUsageSafely(
+    input: Parameters<LogService['recordAiUsage']>[0],
+  ): Promise<void> {
+    try {
+      await this.logs.recordAiUsage(input);
+    } catch {
+      console.error(JSON.stringify({ event: 'ai.usage_log.write_failed', operation: 'ask' }));
+    }
+  }
+}
+
+function toAskResponse(
+  answer: MaterializedAssistantAnswer,
+  retrievedSources: AskResponse['sources'],
+): AskResponse {
+  return {
+    answer: answer.content,
+    sources: selectAnswerSources(retrievedSources, answer.citationSegments),
+    citationSegments: answer.citationSegments,
+    usage: answer.usage,
+  };
+}
+
+function retrievalTraceFailure(retrieval: RetrievalContext): AiFailure | undefined {
+  const failedSteps = retrieval.agent?.steps.filter((step) => step.status === 'failed') ?? [];
+  if (failedSteps.length === 0) return undefined;
+  return {
+    errorName: 'AiRetrievalError',
+    stage: 'retrieval',
+    retryable: true,
+    sanitizedMessage: `${failedSteps.length} authorized retrieval step(s) failed.`,
+  };
 }

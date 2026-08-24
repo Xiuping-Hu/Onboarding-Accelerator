@@ -151,17 +151,23 @@ export class RagWorkflowService {
     await this.requireOwnedRun(sessionId, runId, user.id);
     const events = await this.options.repository.listAudit(runId);
     return {
-      events: events.map((event) => ({
-        id: event.id,
-        eventType: event.eventType,
-        partition: event.partition,
-        stepId: event.stepId,
-        phaseId: event.phaseId,
-        planRevision: event.planRevision,
-        reasonCode: event.reasonCode,
-        eventAt: event.eventAt,
-        metadata: event.metadata,
-      })),
+      events: events
+        .filter(
+          (event) =>
+            event.eventType !== 'phase.retried' &&
+            event.reasonCode !== 'assistant_temporarily_unavailable',
+        )
+        .map((event) => ({
+          id: event.id,
+          eventType: event.eventType,
+          partition: event.partition,
+          stepId: event.stepId,
+          phaseId: event.phaseId,
+          planRevision: event.planRevision,
+          reasonCode: event.reasonCode,
+          eventAt: event.eventAt,
+          metadata: event.metadata,
+        })),
     };
   }
 
@@ -415,7 +421,6 @@ export class RagWorkflowService {
           }
         : {}),
       ...(suspension ? { suspension } : {}),
-      safeErrorCode: record.safeErrorCode,
       createdAt: record.createdAt,
       updatedAt: record.updatedAt,
     };

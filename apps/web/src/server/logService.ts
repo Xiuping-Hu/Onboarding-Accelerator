@@ -2,12 +2,14 @@ import { randomUUID } from 'node:crypto';
 import { appendFile, mkdir, readFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import type {
+  AiUsageOperation,
   AiUsageModelSummary,
   AiUsageStats,
   LogEventRecord,
   LogEventsResponse,
   LogSummaryResponse,
 } from '@onboarding/shared';
+import type { AiFailure } from './core/errors/aiFailure';
 
 export interface RequestLogInput {
   requestId?: string;
@@ -33,15 +35,29 @@ export interface ErrorLogInput {
   userId?: string;
 }
 
+export interface AiFailureLogInput extends AiFailure {
+  userId: string;
+  operation: AiUsageOperation;
+  requestId?: string;
+  sessionId?: string;
+}
+
+export interface AiFailureRecord extends AiFailureLogInput {
+  id: string;
+  occurredAt: string;
+}
+
 export interface LogService {
   recordRequest(input: RequestLogInput): Promise<void>;
   recordAiUsage(input: AiUsageLogInput): Promise<void>;
   recordError(input: ErrorLogInput): Promise<void>;
+  recordAiFailure(input: AiFailureLogInput): Promise<void>;
   summarize(): Promise<LogSummaryResponse>;
   listRecent(limit?: number): Promise<LogEventsResponse>;
 }
 
-type LogEvent = RequestLogEvent | AiUsageLogEvent | ErrorLogEvent;
+type PublicLogEvent = RequestLogEvent | AiUsageLogEvent | ErrorLogEvent;
+type LogEvent = PublicLogEvent | AiFailureLogEvent;
 
 type BaseLogEvent = Pick<LogEventRecord, 'id' | 'timestamp' | 'level'>;
 
@@ -57,6 +73,11 @@ interface AiUsageLogEvent extends BaseLogEvent, AiUsageLogInput {
 
 interface ErrorLogEvent extends BaseLogEvent, ErrorLogInput {
   type: 'error';
+  level: 'error';
+}
+
+interface AiFailureLogEvent extends BaseLogEvent, AiFailureRecord {
+  type: 'ai_failure';
   level: 'error';
 }
 
@@ -92,6 +113,12 @@ export class FileLogService implements LogService {
     });
   }
 
+  async recordAiFailure(input: AiFailureLogInput): Promise<void> {
+    // TODO(admin): Replace the server-only AI failure sink with the protected admin repository
+    // and admin issue view when the admin backend is implemented.
+    await this.append(createAiFailureLogEvent(input));
+  }
+
   async summarize(): Promise<LogSummaryResponse> {
     const summary = createEmptySummary();
     const events = await this.readEvents();
@@ -107,7 +134,7 @@ export class FileLogService implements LogService {
         summary.requestsTotal += 1;
       }
 
-      if (event.type === 'error') {
+      if (event.type === 'error' || event.type === 'ai_failure') {
         summary.errorsTotal += 1;
       }
 
@@ -121,7 +148,7 @@ export class FileLogService implements LogService {
 
   async listRecent(limit = 25): Promise<LogEventsResponse> {
     const safeLimit = Math.min(Math.max(Math.trunc(limit), 1), 100);
-    const events = await this.readEvents();
+    const events = (await this.readEvents()).filter(isPublicLogEvent);
 
     return {
       events: events.slice(-safeLimit).reverse().map(toPublicLogEvent),
@@ -166,11 +193,13 @@ export class FileLogService implements LogService {
 }
 
 export class NoopLogService implements LogService {
-  async recordRequest(): Promise<void> {}
+  async recordRequest(_input: RequestLogInput): Promise<void> {}
 
-  async recordAiUsage(): Promise<void> {}
+  async recordAiUsage(_input: AiUsageLogInput): Promise<void> {}
 
-  async recordError(): Promise<void> {}
+  async recordError(_input: ErrorLogInput): Promise<void> {}
+
+  async recordAiFailure(_input: AiFailureLogInput): Promise<void> {}
 
   async summarize(): Promise<LogSummaryResponse> {
     return createEmptySummary();
@@ -194,6 +223,10 @@ export class ConsoleLogService implements LogService {
     console.error(JSON.stringify({ ...createBaseEvent('error'), type: 'error', ...input }));
   }
 
+  async recordAiFailure(input: AiFailureLogInput): Promise<void> {
+    console.error(JSON.stringify(createAiFailureLogEvent(input)));
+  }
+
   async summarize(): Promise<LogSummaryResponse> {
     return createEmptySummary();
   }
@@ -210,6 +243,26 @@ function createBaseEvent<TLevel extends BaseLogEvent['level']>(
     id: randomUUID(),
     timestamp: new Date().toISOString(),
     level,
+  };
+}
+
+function createAiFailureLogEvent(input: AiFailureLogInput): AiFailureLogEvent {
+  const base = createBaseEvent('error');
+
+  return {
+    ...base,
+    type: 'ai_failure',
+    occurredAt: base.timestamp,
+    errorName: input.errorName,
+    userId: input.userId,
+    operation: input.operation,
+    stage: input.stage,
+    requestId: input.requestId,
+    sessionId: input.sessionId,
+    provider: input.provider,
+    model: input.model,
+    retryable: input.retryable,
+    sanitizedMessage: input.sanitizedMessage,
   };
 }
 
@@ -252,8 +305,12 @@ function createModelSummary(model: string): AiUsageModelSummary {
   };
 }
 
-function toPublicLogEvent(event: LogEvent): LogEventRecord {
+function toPublicLogEvent(event: PublicLogEvent): LogEventRecord {
   return event;
+}
+
+function isPublicLogEvent(event: LogEvent): event is PublicLogEvent {
+  return event.type !== 'ai_failure';
 }
 
 function isNotFoundError(error: unknown): boolean {

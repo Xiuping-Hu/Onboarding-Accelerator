@@ -63,3 +63,19 @@ void test('refinement suspends rather than guessing an unresolved pronoun', () =
   assert.equal(refined.status, 'needs_input');
   assert.ok(refined.missingFields.includes('referenced_entity'));
 });
+
+void test('refinement routes a short greeting without asking for workflow details', () => {
+  const refined = refineInput(
+    {
+      sessionId: baseSession.id,
+      message: 'Hi',
+      webSearchEnabled: false,
+      clientRequestId: 'request-greeting',
+    },
+    {},
+  );
+
+  assert.equal(refined.status, 'ready');
+  assert.deepEqual(refined.missingFields, []);
+  assert.equal(refined.intent, 'answer');
+});
