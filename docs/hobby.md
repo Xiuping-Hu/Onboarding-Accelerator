@@ -31,6 +31,8 @@ The build still runs schema migrations and validates the application settings. R
 
 If a local search misses, Hobby can match words in the text of current, published versions from older indexes. The lookup checks source and passage permissions, uses up to 12 search terms and scores up to 128 candidate passages. It never compares vectors from different embedding models. Revoked, unpublished and ambiguous material stays unavailable. Check a known source after deployment.
 
+Users without an assigned roadmap can browse up to eight published documents on the Resources page. The list excludes the demo handbook and unversioned snapshots. Opening a document checks access and the current version again. When resources are available, an explicit search calls the authenticated Ask endpoint once and shows matching citations without creating a chat. Typing and clearing the search use no actions. If the list is empty, check publication status and the user's access before changing any settings.
+
 Use `GET /health` to check that the response header `x-deployment-profile` is `hobby`, and `GET /ready` to verify database connectivity. These checks do not validate the contents of the index. To change back to `standard`, clear `HOBBY_EXISTING_INDEX_ONLY` in the same release.
 
 ## Isolate the demo sources

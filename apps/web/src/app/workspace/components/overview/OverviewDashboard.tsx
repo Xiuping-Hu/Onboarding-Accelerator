@@ -2,6 +2,7 @@
 
 import React, { useMemo } from 'react';
 import { createWorkspaceDashboardModel } from '@/features/workspace/workspaceDashboardModel';
+import { UnassignedRoadmap } from '../UnassignedRoadmap';
 import { useWorkspaceRoute } from '../WorkspaceRouteContext';
 import { isInitialDashboardLoad } from './DashboardState';
 import { ProgressCard } from './ProgressCard';
@@ -13,6 +14,12 @@ export function OverviewDashboard() {
   const { onboarding, onTransitionTask, pendingTaskIds } = route;
   const isLoading = isInitialDashboardLoad(route);
   const dashboard = useMemo(() => createWorkspaceDashboardModel(onboarding), [onboarding]);
+
+  if (dashboard.roadmap.status === 'empty' && dashboard.roadmap.reason === 'not-assigned') {
+    return (
+      <UnassignedRoadmap view="overview" hasResources={dashboard.resources.status === 'ready'} />
+    );
+  }
 
   return (
     <div className="grid min-w-0 gap-5 pb-2">

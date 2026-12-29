@@ -3,7 +3,12 @@
 import { ListChecksIcon } from 'lucide-react';
 import { useMemo, useRef } from 'react';
 import { Skeleton } from '@/components/ui/skeleton';
-import { deriveAllTasks } from '@/features/workspace/workspaceDashboardModel';
+import {
+  deriveAllTasks,
+  deriveWorkspaceResources,
+  isResourcesOnly,
+} from '@/features/workspace/workspaceDashboardModel';
+import { UnassignedRoadmap } from '../../components/UnassignedRoadmap';
 import { useWorkspaceRoute } from '../../components/WorkspaceRouteContext';
 import { isInitialDashboardLoad } from '../../components/overview/DashboardState';
 import { OnboardingTaskRow } from '../../components/tasks/OnboardingTaskRow';
@@ -39,6 +44,15 @@ export function TasksDashboard() {
           <Skeleton />
         </div>
       </section>
+    );
+  }
+
+  if (isResourcesOnly(onboarding)) {
+    return (
+      <UnassignedRoadmap
+        view="tasks"
+        hasResources={deriveWorkspaceResources(onboarding).status === 'ready'}
+      />
     );
   }
 

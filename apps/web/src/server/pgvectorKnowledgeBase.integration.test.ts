@@ -339,6 +339,87 @@ void test('Hobby existing-index mode rechecks current publication and permission
   assert.equal(await kb.resolveSource('v2:rag:access'), null);
 });
 
+void test('existing-index resources list each authorized document once and recheck links on every read', async (t) => {
+  const { db, kb: demo } = hobbyFixture(t);
+  const scopes = ['all_users'];
+  assert.deepEqual(await demo.listAuthorizedResources(scopes), []);
+  process.env.HOBBY_EXISTING_INDEX_ONLY = 'true';
+  const kb = new PgvectorKnowledgeBase(db, new LocalHashEmbeddingService());
+  await pg.exec(`
+    update knowledge_chunks
+      set title = 'Handbook', excerpt = 'Getting started', uri = 'https://internal.invalid/guide',
+          metadata = metadata || '{"sourceId":"child","documentKey":"handbook","chunkIndex":0,"owner":"private-owner","sourceUri":"kb://internal"}'::jsonb;
+    insert into knowledge_sources (id,current_version_id) values ('hobby-handbook','sample'), ('other','ov');
+    insert into knowledge_source_versions values ('sample','hobby-handbook','published'), ('ov','other','published');
+    insert into knowledge_chunks (id,source_id,source_version_id,title,excerpt,metadata)
+      values ('v1:rag:000','guide','v1','Handbook','Later section','{"documentKey":"handbook","chunkIndex":1}'),
+             ('v1:rag:policy','guide','v1','Policy','Policy text','{"sourceId":"child","documentKey":"policy"}'),
+             ('v1:rag:restricted','guide','v1','Restricted','Not public','{"accessScope":"staff"}'),
+             ('sample:rag:demo','hobby-handbook','sample','Example','Sample text','{}'),
+             ('ov:rag:other','other','ov','Other document','Other text','{"documentKey":"handbook"}');
+    insert into knowledge_chunks (id,embedding_profile,source_id,source_version_id,title,excerpt,metadata)
+      select id,'local:hash-v1:1536',source_id,source_version_id,title,'Local policy',metadata
+        from knowledge_chunks where id = 'v1:rag:policy';
+    insert into knowledge_chunks (id,embedding_profile,excerpt) values ('orphan','local:hash-v1:1536','Legacy');
+  `);
+  assert.deepEqual(await kb.listAuthorizedResources([]), []);
+  assert.deepEqual(await kb.listAuthorizedResources(['staff']), []);
+  const resources = await kb.listAuthorizedResources(scopes);
+  assert.deepEqual(resources.map((r) => r.id).sort(), [
+    'ov:rag:other',
+    'v1:rag:access',
+    'v1:rag:policy',
+  ]);
+  assert.deepEqual(
+    resources.find((r) => r.id === 'v1:rag:access'),
+    {
+      id: 'v1:rag:access',
+      title: 'Handbook',
+      excerpt: 'Getting started',
+      href: '/api/sources/v1%3Arag%3Aaccess?version=v1',
+      sourceType: 'knowledge_base',
+    },
+  );
+  assert.equal(resources.find((r) => r.id === 'v1:rag:policy')?.excerpt, 'Local policy');
+  assert.doesNotMatch(
+    JSON.stringify(resources),
+    /private-owner|internal|metadata|sourceUri|documentKey/,
+  );
+  assert.equal((await kb.listAuthorizedResources([...scopes, 'staff'])).length, 4);
+  const links = new SourceLinkService(
+    new RagService({ search: async () => [] }, [], kb, false),
+    async () => scopes,
+  );
+  const open = () => links.resolveSource('v1:rag:access', 'reader', { sourceVersionId: 'v1' });
+  assert.equal((await open())?.id, 'v1:rag:access');
+  await pg.exec("update knowledge_sources set access_scope = 'staff' where id = 'guide'");
+  assert.deepEqual(
+    (await kb.listAuthorizedResources(scopes)).map((r) => r.id),
+    ['ov:rag:other'],
+  );
+  assert.equal(await open(), null);
+  await pg.exec(
+    "update knowledge_sources set access_scope = 'all_users', current_version_id = 'v2' where id = 'guide'; update knowledge_sources set enabled = false where id = 'other'",
+  );
+  assert.deepEqual(await kb.listAuthorizedResources(scopes), []);
+  assert.equal(await open(), null);
+});
+
+void test('existing-index resources cap the page and never send internal document locations', async (t) => {
+  const { db } = hobbyFixture(t);
+  process.env.HOBBY_EXISTING_INDEX_ONLY = 'true';
+  const kb = new PgvectorKnowledgeBase(db, new LocalHashEmbeddingService());
+  await pg.exec(`
+    insert into knowledge_chunks (id,source_id,source_version_id,title,excerpt,metadata)
+      select 'v1:rag:' || n,'guide','v1','Manual ' || n,'Read https://internal.invalid/' || n,
+        jsonb_build_object('sourceId','file-' || n,'sourceUri','kb://private') from generate_series(1, 14) n;
+  `);
+  const resources = await kb.listAuthorizedResources(['all_users']);
+  assert.equal(resources.length, 8);
+  assert.equal(new Set(resources.map((r) => r.id)).size, 8);
+  assert.doesNotMatch(JSON.stringify(resources), /internal.invalid|kb:\/\/private/);
+});
+
 void test('standard local retrieval remains isolated from published foreign profiles', async () => {
   const { kb } = fixture({}, localHashEmbeddingProfile);
   assert.deepEqual(await kb.retrieve('excerpt'), []);

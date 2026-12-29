@@ -44,7 +44,7 @@ export type WorkspaceRoadmapState =
   | {
       status: 'empty';
       stages: [];
-      reason: 'roadmap-preparing' | 'no-roadmap-content';
+      reason: 'roadmap-preparing' | 'no-roadmap-content' | 'not-assigned';
       message: string;
     }
   | {
@@ -94,6 +94,11 @@ export interface WorkspaceDashboardModel {
   resources: WorkspaceResourcesState;
 }
 
+// An explicit empty list still means published resources mode, not a pending roadmap.
+export function isResourcesOnly(onboarding: WorkspaceOnboardingState | null): boolean {
+  return onboarding?.status === 'empty' && Array.isArray(onboarding.authorizedResources);
+}
+
 export function createWorkspaceDashboardModel(
   onboarding: WorkspaceOnboardingState | null,
 ): WorkspaceDashboardModel {
@@ -112,6 +117,14 @@ export function deriveWorkspaceRoadmap(
     return { status: 'unavailable', stages: [], reason: 'onboarding-unavailable' };
   }
   if (onboarding.status === 'empty') {
+    if (isResourcesOnly(onboarding)) {
+      return {
+        status: 'empty',
+        stages: [],
+        reason: 'not-assigned',
+        message: 'No roadmap assigned',
+      };
+    }
     return {
       status: 'empty',
       stages: [],
@@ -147,7 +160,11 @@ export function deriveWorkspaceProgress(
     return { status: 'unavailable', summary: null, reason: 'onboarding-unavailable' };
   }
   if (onboarding.status === 'empty') {
-    return { status: 'empty', summary: null, message: onboarding.message };
+    return {
+      status: 'empty',
+      summary: null,
+      message: isResourcesOnly(onboarding) ? 'No tasks assigned' : onboarding.message,
+    };
   }
 
   const roadmap = deriveWorkspaceRoadmap(onboarding);
@@ -242,11 +259,19 @@ export function deriveAllTasks(onboarding: WorkspaceOnboardingState): WorkspaceT
 export function deriveWorkspaceResources(
   onboarding: WorkspaceOnboardingState | null,
 ): WorkspaceResourcesState {
-  if (!onboarding || onboarding.status === 'empty') {
+  const sources =
+    onboarding?.status === 'ready'
+      ? onboarding.roadmap.sourceReferences
+      : onboarding?.authorizedResources;
+  if (!Array.isArray(sources)) {
     return { status: 'unavailable', items: [], reason: 'onboarding-unavailable' };
   }
-  const displaySources = getDisplaySourceState(onboarding.roadmap.sourceReferences);
-  if (displaySources.status === 'error') {
+  const displaySources = getDisplaySourceState(sources);
+  if (
+    displaySources.status === 'error' ||
+    (isResourcesOnly(onboarding) &&
+      displaySources.links.some((link) => !link.href.startsWith('/api/sources/')))
+  ) {
     return { status: 'unavailable', items: [], reason: 'source-links-unavailable' };
   }
   if (displaySources.status === 'empty') return { status: 'empty', items: [] };

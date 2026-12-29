@@ -10,12 +10,14 @@ export function AgentComposer({
   onRemoveReference,
   referenceCandidate,
   referencedStep,
+  resourcesOnly,
 }: {
   inputRef: RefObject<HTMLTextAreaElement | null>;
   onAddReference: () => void;
   onRemoveReference: () => void;
   referenceCandidate: GuideStep | null;
   referencedStep: GuideStep | null;
+  resourcesOnly: boolean;
 }) {
   return (
     <>
@@ -45,6 +47,8 @@ export function AgentComposer({
           >
             + Reference selected node: {referenceCandidate.title}
           </button>
+        ) : resourcesOnly ? (
+          <small>Include the topic or tool you want to know about.</small>
         ) : (
           <small>Choose a roadmap stage to add it as chat context.</small>
         )}

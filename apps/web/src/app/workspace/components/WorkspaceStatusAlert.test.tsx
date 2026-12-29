@@ -20,6 +20,7 @@ const { WorkspaceStatusAlert } = await import('./WorkspaceStatusAlert');
 const { WorkspaceRouteProvider } = await import('./WorkspaceRouteContext');
 const { OverviewDashboard } = await import('./overview/OverviewDashboard');
 const { TasksDashboard } = await import('../tasks/components/TasksDashboard');
+const { ResourcesDashboard } = await import('../resources/components/ResourcesDashboard');
 afterEach(cleanup);
 after(() => window.close());
 
@@ -186,12 +187,87 @@ void test('overview reserves room for the chart, current stage and roadmap befor
   assert.equal(view.container.querySelectorAll('[data-slot="skeleton"]').length, 0);
 });
 
-const preparing: WorkspaceOnboardingState = {
+const preparing = {
   status: 'empty',
   message: 'Roadmap is being prepared from the latest knowledge base.',
   newestUnreadNotice: null,
   unreadNoticeCount: 0,
+} satisfies WorkspaceOnboardingState;
+
+const handbook = {
+  id: 'handbook',
+  href: '/api/sources/handbook',
+  title: 'Employee handbook',
+  excerpt: 'Start with account setup.',
 };
+
+for (const Page of [OverviewDashboard, TasksDashboard]) {
+  void test(Page.name + ' points to visible resources without promising a new roadmap', () => {
+    const onboarding = { ...preparing, authorizedResources: [handbook] };
+    const view = render(dashboard(Page, { onboarding }));
+    assert.ok(
+      screen.getByRole('heading', {
+        name: Page === OverviewDashboard ? 'No roadmap assigned' : 'No tasks assigned',
+      }),
+    );
+    assert.equal(
+      screen.getByRole('link', { name: 'Browse resources' }).getAttribute('href'),
+      '/workspace/resources',
+    );
+    assert.ok(!screen.queryByRole('checkbox'));
+    assert.ok(!screen.queryByRole('status'));
+    assert.doesNotMatch(view.container.textContent, /prepared|pending|current roadmap|\d+%/i);
+    view.rerender(dashboard(Page, { onboarding: { ...preparing, authorizedResources: [] } }));
+    assert.ok(screen.getByText(/Onboarding Assistant/));
+    assert.ok(!screen.queryByRole('link', { name: 'Browse resources' }));
+    assert.doesNotMatch(view.container.textContent, /prepared|pending|current roadmap/i);
+    view.rerender(dashboard(Page, { onboarding: preparing }));
+    assert.ok(screen.getByText(preparing.message));
+  });
+}
+
+void test('resources distinguish published, empty, invalid and legacy unavailable responses', () => {
+  const onboarding = { ...preparing, authorizedResources: [handbook] };
+  const view = render(dashboard(ResourcesDashboard, { onboarding }));
+  assert.ok(screen.getByRole('searchbox', { name: 'Search published resources' }));
+  assert.ok(screen.getByRole('heading', { name: handbook.title }));
+  assert.ok(screen.getByText(handbook.excerpt));
+  assert.equal(
+    screen.getByRole('link', { name: 'Open resource' }).getAttribute('href'),
+    handbook.href,
+  );
+
+  view.rerender(
+    dashboard(ResourcesDashboard, { onboarding: { ...preparing, authorizedResources: [] } }),
+  );
+  assert.ok(screen.getByRole('heading', { name: 'No resources available' }));
+  assert.ok(screen.getByText(/no published resources.*access/i));
+  assert.doesNotMatch(view.container.textContent, /roadmap|unavailable/i);
+  assert.ok(!screen.queryByRole('link'));
+  assert.ok(!screen.queryByRole('searchbox'));
+
+  const unsafe = { ...handbook, title: 'Hidden document', href: 'file:///private/handbook.pdf' };
+  view.rerender(
+    dashboard(ResourcesDashboard, {
+      onboarding: { ...preparing, authorizedResources: [handbook, unsafe] },
+    }),
+  );
+  assert.ok(screen.getByText(/could not be safely resolved/i));
+  assert.doesNotMatch(view.container.innerHTML, /private|handbook|Hidden document/i);
+  assert.ok(!screen.queryByRole('link'));
+  view.rerender(dashboard(ResourcesDashboard, { onboarding: preparing }));
+  assert.ok(screen.getByRole('heading', { name: 'Resources unavailable' }));
+});
+
+void test('resources show loading on the first render and preserve genuine load errors', () => {
+  const view = render(dashboard(ResourcesDashboard));
+  assert.ok(screen.getByRole('status', { name: 'Loading onboarding resources' }));
+  assert.ok(!screen.queryByText('Resources unavailable'));
+  view.rerender(dashboard(ResourcesDashboard, { apiError: 'Could not load onboarding progress.' }));
+  assert.ok(screen.getByRole('alert'));
+  assert.ok(screen.getByRole('heading', { name: 'Resources unavailable' }));
+  assert.ok(!screen.queryByRole('searchbox'));
+});
 
 void test('the tasks placeholder reserves the heading and rows without exposing actions', () => {
   const view = render(dashboard(TasksDashboard));

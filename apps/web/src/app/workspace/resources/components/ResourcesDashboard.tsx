@@ -4,14 +4,20 @@ import { FileTextIcon } from 'lucide-react';
 import { useMemo } from 'react';
 import { Skeleton } from '@/components/ui/skeleton';
 import { useWorkspaceRoute } from '../../components/WorkspaceRouteContext';
-import { deriveWorkspaceResources } from '@/features/workspace/workspaceDashboardModel';
-import { ResourceCard, resourceCardClass } from './ResourceCard';
+import { isInitialDashboardLoad } from '../../components/overview/DashboardState';
+import {
+  deriveWorkspaceResources,
+  isResourcesOnly,
+} from '@/features/workspace/workspaceDashboardModel';
+import { PublishedResources, ResourceList } from './PublishedResources';
+import { resourceCardClass } from './ResourceCard';
 
 export function ResourcesDashboard() {
-  const { onboarding, onboardingIsLoading } = useWorkspaceRoute();
+  const route = useWorkspaceRoute();
+  const { onboarding } = route;
   const resources = useMemo(() => deriveWorkspaceResources(onboarding), [onboarding]);
 
-  if (onboardingIsLoading && resources.status === 'unavailable') {
+  if (isInitialDashboardLoad(route)) {
     return (
       <div
         aria-label="Loading onboarding resources"
@@ -45,9 +51,11 @@ export function ResourcesDashboard() {
               {resources.status === 'empty' ? 'No resources available' : 'Resources unavailable'}
             </h2>
             <p className="mt-2 mb-0 max-w-2xl text-sm leading-relaxed text-workspace-muted">
-              {resources.status === 'empty'
-                ? 'Authorized resources attached to your onboarding roadmap will appear here.'
-                : 'Resource links could not be safely resolved. No internal source locations have been exposed.'}
+              {resources.status !== 'empty'
+                ? 'Resource links could not be safely resolved. No internal source locations have been exposed.'
+                : isResourcesOnly(onboarding)
+                  ? 'There are no published resources you can access. Ask your onboarding contact about access.'
+                  : 'Authorized resources attached to your onboarding roadmap will appear here.'}
             </p>
           </div>
         </div>
@@ -55,15 +63,10 @@ export function ResourcesDashboard() {
     );
   }
 
-  return (
-    <ul
-      aria-label="Onboarding resources"
-      className="m-0 grid list-none grid-cols-[repeat(auto-fit,minmax(240px,1fr))] gap-4 p-0 pb-2 max-lg:grid-cols-1"
-    >
-      {resources.items.map((resource) => (
-        <ResourceCard key={resource.id} resource={resource} />
-      ))}
-    </ul>
+  return isResourcesOnly(onboarding) ? (
+    <PublishedResources initial={resources.items} />
+  ) : (
+    <ResourceList items={resources.items} />
   );
 }
 

@@ -1,6 +1,8 @@
 import type { ChatMessage, GuideStep } from '@onboarding/shared';
 import { useRef } from 'react';
 import { Button } from '@/components/ui/button';
+import { isResourcesOnly } from '@/features/workspace/workspaceDashboardModel';
+import { useWorkspaceRoute } from '../WorkspaceRouteContext';
 import { AgentChatHeader } from './AgentChatHeader';
 import { AgentComposer } from './AgentComposer';
 import { AgentThread } from './AgentThread';
@@ -33,6 +35,7 @@ export function AgentChatDrawer({
   userLabel: string;
 }) {
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const resourcesOnly = isResourcesOnly(useWorkspaceRoute().onboarding);
   const { finishTyping, messageById, typingMessageId } = useAssistantTypingMessage(
     messages,
     isRunning,
@@ -40,7 +43,7 @@ export function AgentChatDrawer({
 
   return (
     <section className="grid min-h-0 min-w-0 w-full grid-rows-[auto_minmax(0,1fr)] px-4 pt-4.5 pb-3.5 max-md:px-3 max-md:pt-4 max-md:pb-3">
-      <AgentChatHeader onMinimize={onMinimize} />
+      <AgentChatHeader onMinimize={onMinimize} resourcesOnly={resourcesOnly} />
       <div className="grid min-h-0 min-w-0 grid-rows-[minmax(0,1fr)_auto_auto] gap-2.5 pt-2.5">
         <AgentThread
           messageById={messageById}
@@ -52,7 +55,7 @@ export function AgentChatDrawer({
           <ImportedDraft draft={draft} inputRef={inputRef} />
         ) : (
           <div className="flex flex-wrap gap-1.5" aria-label="Suggested questions">
-            {suggestedQuestions.map((question) => (
+            {(resourcesOnly ? resourceQuestions : suggestedQuestions).map((question) => (
               <Button
                 className="h-auto min-w-0 max-w-full overflow-hidden border-indigo-100 bg-white px-2 py-1.5 text-left text-[11px] font-semibold text-indigo-700 text-ellipsis hover:border-indigo-300 hover:bg-indigo-50 max-md:w-full max-md:whitespace-normal"
                 disabled={isRunning || !canSend}
@@ -79,6 +82,7 @@ export function AgentChatDrawer({
           ) : null}
           <AgentComposer
             inputRef={inputRef}
+            resourcesOnly={resourcesOnly}
             onAddReference={onAddReference}
             onRemoveReference={onRemoveReference}
             referenceCandidate={referenceCandidate}
@@ -97,4 +101,10 @@ const suggestedQuestions = [
   'What should I focus on next?',
   'Which resources can help me?',
   'Show me my current onboarding stage',
+];
+
+const resourceQuestions = [
+  'How do I set up my tools?',
+  'Where can I find team policies?',
+  'Which resources can help me?',
 ];

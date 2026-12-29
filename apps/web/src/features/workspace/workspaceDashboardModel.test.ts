@@ -6,6 +6,7 @@ import {
   deriveAllTasks,
   deriveWorkspaceProgress,
   deriveWorkspaceResources,
+  isResourcesOnly,
 } from './workspaceDashboardModel';
 
 const readyState = {
@@ -148,6 +149,12 @@ void test('keeps missing and ingestion-driven empty state explicit', () => {
     newestUnreadNotice: null,
     unreadNoticeCount: 0,
   };
+  assert.equal(isResourcesOnly(empty), false);
+  assert.deepEqual(deriveWorkspaceResources(empty), {
+    status: 'unavailable',
+    items: [],
+    reason: 'onboarding-unavailable',
+  });
   assert.deepEqual(createWorkspaceDashboardModel(empty).progress, {
     status: 'empty',
     summary: null,
@@ -157,6 +164,45 @@ void test('keeps missing and ingestion-driven empty state explicit', () => {
     status: 'empty',
     items: [],
   });
+});
+
+void test('an explicit resource list means no roadmap assignment, even with no visible documents', () => {
+  const empty: WorkspaceOnboardingState = {
+    status: 'empty',
+    message: 'Roadmap is being prepared from the latest knowledge base.',
+    authorizedResources: [],
+    newestUnreadNotice: null,
+    unreadNoticeCount: 0,
+  };
+  assert.equal(isResourcesOnly(null), false);
+  assert.equal(isResourcesOnly(readyState), false);
+  assert.equal(isResourcesOnly(empty), true);
+  const model = createWorkspaceDashboardModel(empty);
+  assert.equal(model.roadmap.status, 'empty');
+  assert.equal(model.roadmap.reason, 'not-assigned');
+  assert.equal(model.progress.status, 'empty');
+  assert.doesNotMatch(model.progress.message, /being prepared/i);
+  assert.deepEqual(model.upcomingTasks.items, []);
+  assert.deepEqual(deriveAllTasks(empty), []);
+  assert.deepEqual(model.resources, { status: 'empty', items: [] });
+
+  const source = { id: 'tools', title: 'Tool guide', href: '/api/sources/tools' };
+  empty.authorizedResources = [source, { ...source, title: 'Duplicate' }];
+  const resources = deriveWorkspaceResources(empty);
+  assert.equal(resources.status, 'ready');
+  assert.deepEqual(
+    resources.items.map((item) => item.title),
+    ['Tool guide'],
+  );
+  empty.authorizedResources.push({ ...source, href: '/api/sources/wrong-target' });
+  assert.deepEqual(deriveWorkspaceResources(empty), {
+    status: 'unavailable',
+    items: [],
+    reason: 'source-links-unavailable',
+  });
+  // Web references are valid for assigned roadmaps, never for indexed documents.
+  empty.authorizedResources = [{ ...source, href: 'https://example.com/unverified' }];
+  assert.equal(deriveWorkspaceResources(empty).status, 'unavailable');
 });
 
 void test('reports a zero progress denominator as unavailable', () => {

@@ -235,7 +235,13 @@ export function createAppContainer() {
     guide: createGuideController(services.guide),
     logs: createLogController(services.logs),
     onboarding: createOnboardingController(services.onboarding),
-    staticRoadmap: createStaticRoadmapController(services.staticRoadmap),
+    staticRoadmap: createStaticRoadmapController(
+      services.staticRoadmap,
+      vectorKnowledgeBase && !config.authDisabled
+        ? async (ownerId) =>
+            vectorKnowledgeBase.listAuthorizedResources(await resolveRagAccessScopes(ownerId))
+        : undefined,
+    ),
     staticRoadmapCron: createStaticRoadmapCronController({
       service: staticRoadmapWorker,
       enabled: config.staticRoadmapEnabled,

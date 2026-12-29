@@ -1,4 +1,5 @@
 import type {
+  SourceReference,
   TransitionOnboardingTaskRequest,
   TransitionOnboardingTaskResponse,
   UserRoadmapTaskState,
@@ -9,6 +10,7 @@ import { requireControllerUser } from '../../core/http/controller';
 import { AppError } from '../../core/errors/appError';
 import { httpResult } from '../../core/http/httpResult';
 import { parseJsonBody, parseParams } from '../../core/http/requestParsers';
+import { existingIndexOnly } from '../../deploymentProfile';
 import { safeHttpHref } from '../../sourceLinkService';
 import {
   AcknowledgeStaticRoadmapNoticeBodySchema,
@@ -53,10 +55,21 @@ export interface StaticRoadmapServiceContract {
   ): Promise<{ title: string; excerpt: string; uri?: string } | null>;
 }
 
-export function createStaticRoadmapController(service: StaticRoadmapServiceContract) {
+export function createStaticRoadmapController(
+  service: StaticRoadmapServiceContract,
+  listResources?: (ownerId: string) => Promise<SourceReference[]>,
+) {
   const get: Controller = async (context) => {
     const user = requireControllerUser(context);
-    return httpResult.json(await service.getForUser(user.id));
+    const view = await service.getForUser(user.id);
+    if (view.status !== 'empty' || !listResources || !existingIndexOnly()) {
+      return httpResult.json(view);
+    }
+    // A failed access check or lookup must never substitute a broader audience.
+    const authorizedResources = await listResources(user.id).catch(() => []);
+    return httpResult.json({ ...view, authorizedResources }, 200, {
+      'cache-control': 'private, no-store',
+    });
   };
 
   const transitionTask: Controller = async (context) => {

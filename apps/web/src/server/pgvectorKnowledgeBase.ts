@@ -1,4 +1,4 @@
-import type { SourceProvenance } from '@onboarding/shared';
+import type { SourceProvenance, SourceReference } from '@onboarding/shared';
 import { Prisma } from '@/generated/prisma/client';
 import { existingIndexOnly, isHobbyProfile } from './deploymentProfile';
 import { localHashEmbeddingProfile } from './embeddingProfile';
@@ -12,6 +12,7 @@ import {
   type VectorRetrieval,
 } from './pgvectorRetrievalCache';
 import { retrievalTerms } from './retrievalQuery';
+import { internalSourceHref } from './sourceLinkService';
 
 export type { VectorCacheOptions } from './pgvectorRetrievalCache';
 
@@ -68,6 +69,40 @@ export class PgvectorKnowledgeBase {
     allowedAccessScopes = this.allowedAccessScopes,
   ): Promise<SourceProvenance[]> {
     return (await this.retrieveWithStats(query, allowedAccessScopes)).sources;
+  }
+
+  async listAuthorizedResources(scopes: string[]): Promise<SourceReference[]> {
+    if (!this.existingIndex || !scopes.length) return [];
+    // A single registered source may contain many documents. Deduplicate only
+    // after applying the same live permissions used by the preview endpoint.
+    const document = Prisma.sql`coalesce(nullif(chunks.metadata->>'documentKey', ''),
+        nullif(chunks.metadata->>'sourceId', ''), chunks.source_id)`;
+    const rows = await this.db.$queryRaw<
+      Array<{ id: string; source_version_id: string; title: string; excerpt: string }>
+    >(Prisma.sql`
+      select distinct on (chunks.source_id, ${document})
+             chunks.id, chunks.source_version_id, left(chunks.title, 180) as title,
+             left(chunks.excerpt, 240) as excerpt
+        ${chunkSources}
+       where ${this.visibleChunks(scopes, 'link')}
+         and btrim(chunks.title) <> '' and chunks.id not in ('', '.', '..')
+       order by chunks.source_id, ${document}, (chunks.embedding_profile = ${this.embeddingProfile}) desc,
+                chunks.metadata->'chunkIndex', chunks.id
+       limit 8`);
+    // Legacy titles and excerpts can themselves contain document locations.
+    const location = /[a-z][a-z0-9+.-]*:\/\//i;
+    return rows.flatMap(({ id, source_version_id, title, excerpt }) => {
+      if (location.test(title) || location.test(id) || location.test(source_version_id)) return [];
+      return [
+        {
+          id,
+          title,
+          ...(!location.test(excerpt) && { excerpt }),
+          sourceType: 'knowledge_base' as const,
+          href: internalSourceHref(id, { sourceVersionId: source_version_id }),
+        },
+      ];
+    });
   }
 
   async retrieveWithStats(

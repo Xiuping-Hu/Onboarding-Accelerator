@@ -539,6 +539,8 @@ export type WorkspaceOnboardingState =
   | {
       status: 'empty';
       message: 'Roadmap is being prepared from the latest knowledge base.';
+      /** Present on read-only deployments even when no published resources are visible. */
+      authorizedResources?: SourceReference[];
       newestUnreadNotice: null;
       unreadNoticeCount: 0;
     }

@@ -20,6 +20,7 @@ const { AppRouterContext } =
   await import('next/dist/shared/lib/app-router-context.shared-runtime.js');
 const { WorkspaceExperience } = await import('./WorkspaceExperience');
 const { WorkspaceShell } = await import('./WorkspaceShell');
+const { ResourcesDashboard } = await import('../resources/components/ResourcesDashboard');
 
 const originalFetch = globalThis.fetch;
 let pushedPaths: string[] = [];
@@ -40,6 +41,40 @@ afterEach(() => {
   mobileViewport = false;
   pushedPaths = [];
   globalThis.fetch = originalFetch;
+});
+
+void test('the assistant offers document questions instead of roadmap controls without an assignment', async () => {
+  const onboardingState = createEmptyOnboardingState();
+  assert.equal(onboardingState.status, 'empty');
+  onboardingState.authorizedResources = [];
+  const requests = installWorkspaceFetch([createSessionFixture('plan-1', 'First plan')], {
+    onboardingState,
+  });
+  const view = render(shellAt('/workspace', <p>Overview route body</p>));
+  assert.ok(await screen.findByRole('button', { name: 'How do I set up my tools?' }));
+  assert.ok(screen.getByRole('textbox', { name: 'Message the onboarding assistant' }));
+  assert.doesNotMatch(
+    view.container.textContent,
+    /build your onboarding plan|choose a roadmap stage|current onboarding stage/i,
+  );
+  assert.equal(
+    requests.some((path) => path.includes('/chat') || path.includes('/ask')),
+    false,
+  );
+});
+
+void test('assigned roadmap resources keep their external links and existing assistant suggestions', async () => {
+  const onboardingState = createReadyOnboardingState('notice', 'v1', 1);
+  assert.equal(onboardingState.status, 'ready');
+  const policy = { id: 'policy', title: 'Policy', href: 'https://example.com/policy' };
+  onboardingState.roadmap.sourceReferences = [{ ...policy, sourceType: 'web' }];
+  installWorkspaceFetch([createSessionFixture('plan-1', 'First plan')], { onboardingState });
+  render(shellAt('/workspace/resources', <ResourcesDashboard />));
+  const link = await screen.findByRole('link', { name: /Open resource/ });
+  assert.equal(link.getAttribute('href'), policy.href);
+  assert.equal(link.getAttribute('rel'), 'noopener noreferrer');
+  assert.ok(!screen.queryByRole('searchbox', { name: 'Search published resources' }));
+  assert.ok(await screen.findByRole('button', { name: 'Show me my current onboarding stage' }));
 });
 
 void test('clears an imported fragment before session loading and waits for review without sending it', async () => {

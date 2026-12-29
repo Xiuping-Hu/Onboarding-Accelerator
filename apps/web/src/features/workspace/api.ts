@@ -1,4 +1,5 @@
 import type {
+  AskResponse,
   CurrentUserResponse,
   ChatRequest,
   ChatResponse,
@@ -24,6 +25,7 @@ import {
   type ChatOptions,
 } from '../../../../../packages/assistant-sdk';
 import { sessionPath } from '../../../../../packages/shared/src/sessionPath';
+import { ASSISTANT_FAILURE_RESPONSE } from '../../lib/assistantResponsePolicy';
 
 export interface AccountSession {
   userId: string;
@@ -95,6 +97,18 @@ function toAccountSession(user: CurrentUserResponse['user']): AccountSession {
 
 export async function listSessions(): Promise<ListSessionsResponse> {
   return requestJson<ListSessionsResponse>('/api/sessions');
+}
+
+/** A deliberate resource search consumes one Ask action without mutating a chat. */
+export async function searchPublishedResources(question: string, signal: AbortSignal) {
+  const { answer, sources } = await requestJson<AskResponse>('/api/ask', {
+    method: 'POST',
+    body: JSON.stringify({ question, webSearchEnabled: false }),
+    signal,
+    cache: 'no-store',
+  });
+  if (answer === ASSISTANT_FAILURE_RESPONSE) throw new Error('Resource search unavailable');
+  return sources;
 }
 
 export async function createSession(payload: CreateSessionRequest): Promise<CreateSessionResponse> {

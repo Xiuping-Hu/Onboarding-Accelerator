@@ -36,6 +36,86 @@ void test('static roadmap read is scoped to the authenticated owner', async () =
   assert.deepEqual(jsonBody(result), view);
 });
 
+void test('only an authenticated existing-index empty view gets a private resource list', async (t) => {
+  const before = process.env;
+  t.after(() => {
+    process.env = before;
+  });
+  process.env = { DEPLOYMENT_PROFILE: 'hobby' };
+  const read = serviceStub();
+  const empty = await read.getForUser('owner-a');
+  const list = t.mock.fn(async (_ownerId: string) => [
+    { id: 'v1:rag:policy', title: 'Policy', href: '/api/sources/v1%3Arag%3Apolicy?version=v1' },
+  ]);
+  const controller = createStaticRoadmapController(read, list);
+  assert.deepEqual(jsonBody(await controller.get(context('GET'))), empty);
+  process.env.HOBBY_EXISTING_INDEX_ONLY = 'true';
+  await assert.rejects(
+    async () => controller.get({ ...context('GET'), user: undefined }),
+    /Authenticated route/,
+  );
+  const result = await controller.get(context('GET', undefined, {}, 'owner-b'));
+  assert.equal(result.headers?.['cache-control'], 'private, no-store');
+  assert.equal(list.mock.callCount(), 1);
+  assert.deepEqual(list.mock.calls[0]?.arguments, ['owner-b']);
+  assert.deepEqual(jsonBody(result), {
+    ...empty,
+    authorizedResources: await list.mock.calls[0]?.result,
+  });
+  const failed = createStaticRoadmapController(read, async () => {
+    throw new Error('private failure');
+  });
+  assert.deepEqual(jsonBody(await failed.get(context('GET'))), {
+    ...empty,
+    authorizedResources: [],
+  });
+});
+
+void test('an assigned roadmap never consults the existing-index fallback', async (t) => {
+  const before = process.env;
+  t.after(() => {
+    process.env = before;
+  });
+  process.env = { DEPLOYMENT_PROFILE: 'hobby', HOBBY_EXISTING_INDEX_ONLY: 'true' };
+  const read = serviceStub({
+    getForUser: async () => ({
+      status: 'ready',
+      roadmap: {
+        roadmapId: 'root',
+        versionId: 'v1',
+        versionNumber: 1,
+        title: 'Existing',
+        stages: [],
+        sourceReferences: [],
+      },
+      userState: {
+        appliedVersionId: 'v1',
+        stateRevision: 1,
+        syncStatus: 'current',
+        tasks: [],
+        upcomingTasks: [],
+        progress: {
+          percentComplete: null,
+          completedWeight: 0,
+          totalWeight: 0,
+          completedTaskCount: 0,
+          totalTaskCount: 0,
+          currentStageId: null,
+        },
+      },
+      newestUnreadNotice: null,
+      unreadNoticeCount: 0,
+    }),
+  });
+  const list = t.mock.fn(async () => []);
+  const controller = createStaticRoadmapController(read, list);
+  assert.deepEqual(
+    jsonBody(await controller.get(context('GET'))),
+    await read.getForUser('owner-a'),
+  );
+  assert.equal(list.mock.callCount(), 0);
+});
+
 void test('task transition accepts only the personal-progress contract and maps replay state', async () => {
   const calls: unknown[] = [];
   const controller = createStaticRoadmapController(
