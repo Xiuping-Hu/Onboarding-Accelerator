@@ -7,6 +7,7 @@ import { writeKnowledgeChunks } from './knowledgeChunkWriter';
 void test('writeKnowledgeChunks uses parameterized Prisma SQL for upsert and cleanup', async () => {
   const queries: Prisma.Sql[] = [];
   const db = {
+    knowledgeSource: { findFirst: async () => null },
     $executeRaw: async (query: Prisma.Sql) => {
       queries.push(query);
       return 1;
@@ -31,6 +32,11 @@ void test('writeKnowledgeChunks uses parameterized Prisma SQL for upsert and cle
   assert.match(queries[1]?.sql ?? '', /embedding_profile/);
   assert.ok(queries[1]?.values.includes('wayfinder'));
   assert.ok(queries[1]?.values.includes('chunk-1'));
+  for (const query of queries) {
+    assert.match(query.sql, /knowledge_chunks.source_id is null/);
+    assert.match(query.sql, /knowledge_chunks.source_version_id is null/);
+    assert.ok(query.values.includes('wayfinder'));
+  }
 });
 
 void test('version-scoped chunks use immutable physical IDs and are never updated or deleted', async () => {

@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; script-src 'sha256-__HASH__'"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Saved replies · Offline SSE demo</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: #edf3f2;
+        color: #142f36;
+        font:
+          1rem/1.55 system-ui,
+          sans-serif;
+      }
+      main {
+        max-width: 39rem;
+        margin: clamp(1rem, 7vh, 5rem) auto;
+        padding: 0 1rem;
+      }
+      header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 1rem;
+        color: #23585a;
+      }
+      header strong,
+      h2,
+      label {
+        font-size: 0.8rem;
+        font-weight: 700;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+      }
+      header span {
+        border: 1px solid #83aba1;
+        border-radius: 2rem;
+        padding: 0.2rem 0.85rem;
+        font-size: 0.85rem;
+      }
+      h1 {
+        margin: 1.5rem 0 0.6rem;
+        font-size: clamp(1.8rem, 6vw, 2.65rem);
+        line-height: 1.12;
+        letter-spacing: -0.04em;
+      }
+      p,
+      h2 {
+        margin: 0;
+      }
+      h2 {
+        color: #11665e;
+        margin-bottom: 0.4rem;
+      }
+      article {
+        background: white;
+        margin: 1.5rem 0 1rem;
+        padding: clamp(1rem, 5vw, 2rem);
+        border: 1px solid #ccdcd9;
+        border-radius: 1.25rem;
+        box-shadow: 0 8px 28px #142f360a;
+      }
+      #question {
+        font-size: 1.25rem;
+        font-weight: 600;
+        margin-bottom: 1.3rem;
+      }
+      select,
+      button {
+        font: inherit;
+        padding: 0.7rem;
+        border: 1px solid #89a29e;
+        border-radius: 0.55rem;
+        background: white;
+        color: inherit;
+      }
+      select {
+        width: 100%;
+        margin: 0.4rem 0 1rem;
+      }
+      div {
+        display: flex;
+        gap: 0.7rem;
+        flex-wrap: wrap;
+      }
+      button {
+        flex: 1 auto;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      #send {
+        background: #09675e;
+        border-color: #09675e;
+        color: white;
+      }
+      :disabled {
+        cursor: default;
+        opacity: 0.6;
+      }
+      button:enabled:hover {
+        text-decoration: underline;
+      }
+      :focus-visible {
+        outline: 3px solid #164bb0;
+        outline-offset: 3px;
+      }
+      #status {
+        margin-top: 1.5rem;
+        border-left: 0.25rem solid #268073;
+        padding-left: 0.9rem;
+      }
+      #error {
+        color: #a22c1d;
+        font-weight: 600;
+      }
+      #error:not(:empty),
+      ol {
+        margin: 0.8rem 0 0;
+      }
+      #reply:not(:empty) {
+        border-top: 1px solid #ccdcd9;
+        margin-top: 1.5rem;
+        overflow-wrap: anywhere;
+      }
+      #reply h2 {
+        margin-top: 1.25rem;
+      }
+      ol {
+        padding-left: 1.3rem;
+      }
+      small {
+        display: block;
+        color: #455f63;
+        font-size: 0.9rem;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header><strong>Onboarding assistant</strong><span>Offline demo</span></header>
+      <h1>Follow a saved reply</h1>
+      <p>
+        Watch server-sent events (SSE) arrive in pieces. The answer and its sources appear together
+        after verification.
+      </p>
+      <article aria-labelledby="question">
+        <h2>Sample question</h2>
+        <p id="question"></p>
+        <label for="scenario">Stream scenario</label>
+        <select id="scenario">
+          <option value="complete">Receive a reply in parts</option>
+          <option value="recover">Disconnect and recover</option>
+          <option value="mismatch">Receive a mismatched frame ID</option>
+          <option value="unrelated">Find another turn after disconnect</option>
+          <option value="error">Receive a server error</option>
+        </select>
+        <div>
+          <button type="button" id="send">Run demo</button>
+          <button type="button" id="cancel" aria-keyshortcuts="Escape" disabled>
+            Cancel (Esc)
+          </button>
+        </div>
+        <p role="status" id="status">Ready. Each run starts a fresh simulated session.</p>
+        <p role="alert" id="error"></p>
+        <section
+          id="reply"
+          aria-label="Confirmed response"
+          aria-live="polite"
+          aria-atomic="true"
+        ></section>
+      </article>
+      <small
+        >Uses a fixed example in memory. No sign-in, network requests or data collection.</small
+      >
+    </main>
+    <!-- bundle -->
+  </body>
+</html>

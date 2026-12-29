@@ -1,3 +1,4 @@
+import { isHobbyProfile } from './deploymentProfile';
 import { openAiFetch } from './infrastructure/ai/providerFetch';
 
 export interface EmbeddingProvider {
@@ -33,7 +34,7 @@ export class OpenAiEmbeddingService implements EmbeddingProvider {
   ) {}
 
   async embed(text: string): Promise<number[] | undefined> {
-    if (!this.config.apiKey) {
+    if (isHobbyProfile() || !this.config.apiKey) {
       return undefined;
     }
 

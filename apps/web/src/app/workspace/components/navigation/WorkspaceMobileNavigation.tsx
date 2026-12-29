@@ -4,6 +4,21 @@ import React from 'react';
 import { Sheet, SheetContent, SheetTitle } from '@/components/ui/sheet';
 import { WorkspaceNavigation } from './WorkspaceNavigation';
 
+const mobileTrigger = '[aria-controls="workspace-mobile-navigation"]';
+const desktopRail = '#workspace-primary-navigation-content';
+
+export function restoreNavigationFocus(blurred?: HTMLElement) {
+  const mobile = window.matchMedia('(max-width: 767px)');
+  // Crossing the breakpoint blurs the hidden navigation before the resize event.
+  if (blurred && !blurred.closest(mobile.matches ? desktopRail : mobileTrigger)) return;
+  window.requestAnimationFrame(() => {
+    // A route change may already have focused its destination heading.
+    if (document.activeElement !== document.body) return;
+    const target = mobile.matches ? mobileTrigger : `${desktopRail} a[aria-current="page"]`;
+    document.querySelector<HTMLElement>(target)?.focus();
+  });
+}
+
 export function WorkspaceMobileNavigation({
   onOpenChange,
   onSignOut,
@@ -25,9 +40,7 @@ export function WorkspaceMobileNavigation({
         id="workspace-mobile-navigation"
         onCloseAutoFocus={(event) => {
           event.preventDefault();
-          window.requestAnimationFrame(() => {
-            document.querySelector<HTMLElement>('[aria-label="Open navigation"]')?.focus();
-          });
+          restoreNavigationFocus();
         }}
         onOpenAutoFocus={(event) => {
           event.preventDefault();

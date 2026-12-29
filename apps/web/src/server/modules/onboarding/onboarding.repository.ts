@@ -145,6 +145,7 @@ export interface StoredRoadmapProposal extends RoadmapChangeProposal {
 export interface CancelOnboardingPlanInput {
   ownerId: string;
   sessionId: string;
+  planId: string;
   expectedPlanRevision: number;
   idempotencyKey: string;
   reason: string;
@@ -167,6 +168,20 @@ export interface TransitionTaskInput {
   source: OnboardingTaskMutationSource;
   actorId: string;
   changedAt: string;
+  /** Run the service's role and dependency checks on the write snapshot, after replay detection. */
+  assertAllowed(current: OnboardingPlanAggregate, task: StoredTaskInstance): void;
+}
+
+export function matchesTaskCommand(
+  event: { taskId: string; toStatus: string; source: string; taskRevision: number },
+  input: TransitionTaskInput,
+): boolean {
+  return (
+    event.taskId === input.taskId &&
+    event.toStatus === input.status &&
+    event.source === input.source &&
+    event.taskRevision === input.expectedRevision + 1
+  );
 }
 
 export type TransitionTaskResult =
@@ -255,25 +270,25 @@ export class InMemoryOnboardingRepository implements OnboardingRepository {
     );
     if (!plan) return { kind: 'not_found' };
 
+    const task = this.store.tasks.find(
+      (candidate) =>
+        candidate.id === input.taskId && candidate.planId === plan.id && !candidate.retiredAt,
+    );
+    if (!task) return { kind: 'not_found' };
     const duplicate = this.store.events.find(
       (event) => event.planId === plan.id && event.idempotencyKey === input.idempotencyKey,
     );
     if (duplicate) {
-      return duplicate.taskId === input.taskId &&
-        duplicate.toStatus === input.status &&
-        duplicate.source === input.source
+      return matchesTaskCommand(duplicate, input)
         ? { kind: 'duplicate', aggregate: this.toAggregate(plan) }
         : { kind: 'idempotency_conflict' };
     }
 
-    const task = this.store.tasks.find(
-      (candidate) => candidate.id === input.taskId && candidate.planId === plan.id,
-    );
-    if (!task) return { kind: 'not_found' };
     if (task.revision !== input.expectedRevision) {
       return { kind: 'revision_conflict', actualRevision: task.revision };
     }
     if (task.status === input.status) return { kind: 'no_change' };
+    input.assertAllowed(this.toAggregate(plan), clone(task));
 
     const fromStatus = task.status;
     task.status = input.status;
@@ -307,6 +322,9 @@ export class InMemoryOnboardingRepository implements OnboardingRepository {
       (candidate) => candidate.ownerId === input.ownerId && candidate.status === 'active',
     );
     if (!plan) return { kind: 'not_found' };
+    if (plan.id !== input.aggregate.plan.id) {
+      return { kind: 'revision_conflict', actualRevision: plan.revision };
+    }
     const duplicate = this.store.revisionEvents.find(
       (event) => event.planId === plan.id && event.idempotencyKey === input.idempotencyKey,
     );
@@ -401,12 +419,13 @@ export class InMemoryOnboardingRepository implements OnboardingRepository {
       const duplicate = this.store.revisionEvents.find(
         (event) =>
           event.ownerId === input.ownerId &&
+          event.planId === input.planId &&
           event.idempotencyKey === input.idempotencyKey &&
           event.commandType === 'cancel_plan',
       );
       return duplicate ? { kind: 'duplicate', planId: duplicate.planId } : { kind: 'not_found' };
     }
-    if (plan.revision !== input.expectedPlanRevision) {
+    if (plan.id !== input.planId || plan.revision !== input.expectedPlanRevision) {
       return { kind: 'revision_conflict', actualRevision: plan.revision };
     }
     plan.status = 'cancelled';

@@ -36,7 +36,7 @@ export function UpcomingTasksCard({
         </Link>
       </div>
       {isLoading && tasks.status === 'unavailable' ? (
-        <div aria-label="Loading upcoming tasks" className="mt-4 grid gap-2" role="status">
+        <div aria-hidden="true" className="mt-4 grid gap-2">
           <Skeleton className="h-12 w-full" />
           <Skeleton className="h-12 w-full" />
         </div>

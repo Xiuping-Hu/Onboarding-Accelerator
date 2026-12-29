@@ -4,6 +4,15 @@ import type { WorkspaceRoadmapStage } from '@/features/workspace/workspaceDashbo
 import { cn } from '@/lib/utils';
 import { dashboardCardClass } from './DashboardState';
 
+// Leave native painting to the browser in forced colors, including the filled segment.
+const progressClass = cn(
+  'block h-2 w-full min-w-0',
+  'not-forced-colors:appearance-none not-forced-colors:overflow-hidden not-forced-colors:rounded-full not-forced-colors:border-0 not-forced-colors:bg-workspace-assistant-soft',
+  'not-forced-colors:[&::-webkit-progress-bar]:rounded-full not-forced-colors:[&::-webkit-progress-bar]:bg-workspace-assistant-soft',
+  'not-forced-colors:[&::-webkit-progress-value]:rounded-full not-forced-colors:[&::-webkit-progress-value]:bg-workspace-assistant',
+  'not-forced-colors:[&::-moz-progress-bar]:rounded-full not-forced-colors:[&::-moz-progress-bar]:bg-workspace-assistant',
+);
+
 const stageStyles: Record<
   WorkspaceRoadmapStage['status'],
   { marker: string; badge: string; card: string }
@@ -47,6 +56,11 @@ export function RoadmapStageCard({ stage }: { stage: WorkspaceRoadmapStage }) {
             ? 'Overdue'
             : 'Status unavailable';
   const styles = stageStyles[stage.status];
+  const progressText = [
+    stage.requiredOnly ? 'Required tasks' : 'Tasks',
+    `${stage.completedTaskCount} of ${stage.totalTaskCount} satisfied`,
+    ...(stage.waivedTaskCount ? [`${stage.waivedTaskCount} waived`] : []),
+  ].join(' · ');
 
   return (
     <li
@@ -62,16 +76,28 @@ export function RoadmapStageCard({ stage }: { stage: WorkspaceRoadmapStage }) {
       >
         {stage.position}
       </span>
-      <article className={cn(dashboardCardClass, 'p-4', styles.card)}>
+      <article className={cn(dashboardCardClass, 'p-4 [overflow-wrap:anywhere]', styles.card)}>
         <div className="flex items-start justify-between gap-3 max-md:flex-col max-md:gap-2">
-          <h3 className="m-0 text-sm font-bold text-workspace-heading">{stage.title}</h3>
-          <Badge className={styles.badge} variant="outline">
+          <h3 className="m-0 min-w-0 text-sm font-bold text-workspace-heading">{stage.title}</h3>
+          <Badge className={cn(styles.badge, 'max-w-full whitespace-normal')} variant="outline">
             {statusLabel}
           </Badge>
         </div>
         <p className="mt-2 mb-3 text-sm leading-relaxed text-workspace-muted">
           {stage.description}
         </p>
+        {stage.status !== 'status-unavailable' ? (
+          <div className="mb-3 grid grid-cols-1 gap-1 text-xs text-workspace-muted">
+            <span>{progressText}</span>
+            <progress
+              aria-label={`${stage.title} stage progress`}
+              aria-valuetext={progressText}
+              className={progressClass}
+              max={stage.totalTaskCount}
+              value={stage.completedTaskCount}
+            />
+          </div>
+        ) : null}
         {stage.dueAt ? (
           <p className="mt-0 mb-3 text-xs font-semibold text-workspace-muted">
             Due{' '}

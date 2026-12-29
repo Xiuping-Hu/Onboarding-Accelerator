@@ -1,9 +1,8 @@
 'use client';
 
-import type { GuideGraph, KnowledgeSource } from '@onboarding/shared';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { GuideGraph } from '@onboarding/shared';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { getRootGuide } from '../api';
-import { mergeSources, mergeSourcesForActiveSession } from '../workspaceThreadModel';
 import { formatWorkspaceError } from './useWorkspaceSessions';
 
 export function useWorkspaceGuide({
@@ -16,7 +15,6 @@ export function useWorkspaceGuide({
   const [graph, setGraph] = useState<GuideGraph | null>(null);
   const [selectedStepId, setSelectedStepId] = useState<string | null>(null);
   const [referencedStepId, setReferencedStepId] = useState<string | null>(null);
-  const [sources, setSources] = useState<KnowledgeSource[]>([]);
   const [knowledgeMapEnabled, setKnowledgeMapEnabled] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [apiError, setApiError] = useState<string | null>(null);
@@ -24,9 +22,16 @@ export function useWorkspaceGuide({
   const guideSessionIdRef = useRef(guideSessionId);
   const guideLoadRequestRef = useRef(0);
 
-  useEffect(() => {
+  // The roadmap stays mounted across chats. A reference belongs to just one turn.
+  const clearChatContext = useCallback(() => {
+    setSelectedStepId(null);
+    setReferencedStepId(null);
+  }, []);
+
+  useLayoutEffect(() => {
     activeSessionIdRef.current = activeSessionId;
-  }, [activeSessionId]);
+    clearChatContext();
+  }, [activeSessionId, clearChatContext]);
 
   useEffect(() => {
     guideSessionIdRef.current = guideSessionId;
@@ -53,7 +58,6 @@ export function useWorkspaceGuide({
       }
       setKnowledgeMapEnabled(response.knowledgeMapEnabled === true);
       setGraph(response.graph);
-      setSources((current) => mergeSources(current, response.graph.sources));
       const focusId = response.focusStepId ?? response.graph.rootId;
       setSelectedStepId(response.graph.emptyReason === 'not_created' ? null : focusId);
     } catch (error) {
@@ -69,11 +73,9 @@ export function useWorkspaceGuide({
   useEffect(() => {
     if (!guideSessionId) return;
     setGraph(null);
-    setSelectedStepId(null);
-    setReferencedStepId(null);
-    setSources([]);
+    clearChatContext();
     void loadGuide(guideSessionId);
-  }, [guideSessionId, loadGuide]);
+  }, [guideSessionId, loadGuide, clearChatContext]);
 
   function referenceStep(stepId: string) {
     if (!graph?.steps.some((step) => step.id === stepId)) return;
@@ -81,31 +83,20 @@ export function useWorkspaceGuide({
     setReferencedStepId(stepId);
   }
 
-  function mergeChatSources(incoming: KnowledgeSource[], responseSessionId: string) {
-    setSources((current) =>
-      mergeSourcesForActiveSession(
-        current,
-        incoming,
-        activeSessionIdRef.current,
-        responseSessionId,
-      ),
-    );
-  }
-
   function focusFromChat(stepIds: string[] | undefined, responseSessionId: string) {
-    if (activeSessionIdRef.current !== responseSessionId || !stepIds?.length) return;
-    setSelectedStepId((current) => stepIds[0] ?? current);
+    if (activeSessionIdRef.current !== responseSessionId) return;
+    setSelectedStepId(stepIds?.[0] ?? null);
   }
 
   return {
     apiError,
+    clearChatContext,
     clearReference: () => setReferencedStepId(null),
     focusFromChat,
     graph,
     isGuideEmpty: graph?.emptyReason === 'not_created',
     isLoading,
     knowledgeMapEnabled,
-    mergeChatSources,
     referenceCandidate,
     referencedStep,
     referenceStep,
@@ -116,6 +107,5 @@ export function useWorkspaceGuide({
     selectReferenceCandidate: () => {
       if (referenceCandidate) setReferencedStepId(referenceCandidate.id);
     },
-    sources,
   };
 }

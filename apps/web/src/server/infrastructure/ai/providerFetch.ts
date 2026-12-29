@@ -1,4 +1,5 @@
 import { ProxyAgent, fetch as undiciFetch } from 'undici';
+import { isHobbyProfile } from '../../deploymentProfile';
 
 let configuredProxyUrl: string | undefined;
 let proxyDispatcher: ProxyAgent | undefined;
@@ -42,6 +43,8 @@ async function providerFetch(
   init: RequestInit,
   proxyUrl: string | undefined,
 ): Promise<Response> {
+  // Also covers transcription and callers outside the application container.
+  if (isHobbyProfile()) throw new Error('External AI requests are disabled in the hobby profile.');
   if (!proxyUrl) {
     return fetch(url, init);
   }

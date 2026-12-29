@@ -107,3 +107,33 @@ void test('plan validation rejects dependency cycles', () => {
   invalid.phases[0]!.dependsOn = ['phase-2'];
   assert.throws(() => validatePlan(invalid), PlanValidationError);
 });
+
+void test('correction fails closed for stale, completed, never-retry or unauthorized phases', () => {
+  const failure: FailurePacket = {
+    runId: 'run-1',
+    planRevision: 0,
+    phaseId: 'phase-1',
+    phaseRevision: 0,
+    failureClass: 'verification',
+    errorCode: 'tool_output_verification_failed',
+    safeMessage: 'The output did not pass verification.',
+    inputHash: 'hash',
+    completedPhaseIds: [],
+    evidenceRefs: [],
+  };
+  assert.throws(
+    () => correctPlanPhase(plan(), { ...failure, planRevision: 1 }),
+    PlanValidationError,
+  );
+  assert.throws(
+    () => correctPlanPhase(plan(), { ...failure, completedPhaseIds: ['phase-1'] }),
+    PlanValidationError,
+  );
+  assert.throws(
+    () => correctPlanPhase(plan(), { ...failure, failureClass: 'authorization' }),
+    PlanValidationError,
+  );
+  const protectedPlan = plan();
+  protectedPlan.phases[0]!.retryPolicy = 'never';
+  assert.throws(() => correctPlanPhase(protectedPlan, failure), PlanValidationError);
+});

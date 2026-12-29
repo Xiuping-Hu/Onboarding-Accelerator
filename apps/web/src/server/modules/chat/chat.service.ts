@@ -1,4 +1,12 @@
 import { randomUUID } from 'node:crypto';
+import { readAssistantMemory } from '../memory/assistantMemory';
+import { retrievalTiming, type GroundedAnswerCache } from '../assistant/answerCache';
+import { requireAssistantScopes } from '../assistant/assistantAccess';
+import {
+  assistantStageFailure,
+  bypassForAnswerContext,
+  retrievalTraceFailure,
+} from '../assistant/assistantWorkflow';
 import type {
   ChatMessage,
   ChatRequest,
@@ -15,6 +23,7 @@ import { NoopLogService, type LogService } from '../../logService';
 import type { SessionRepository } from '../../sessionRepository';
 import { touchSession } from '../../sessionRepository';
 import type { KnowledgeMapService } from '../knowledge-maps/knowledgeMap.application.service';
+import { projectedNodeIds } from '../../knowledgeMapProjection';
 import {
   DirectSourceLinkResolver,
   PERSISTED_SOURCE_EXCERPT,
@@ -22,6 +31,7 @@ import {
   type SourceLinkResolver,
 } from '../../sourceLinkService';
 import {
+  followsCompanyQuestion,
   materializeFailedAnswer,
   materializeProviderAnswer,
   normalizeCitationSegments,
@@ -42,6 +52,7 @@ export class ChatService {
     private readonly knowledgeMaps?: KnowledgeMapService,
     private readonly sourceLinks: SourceLinkResolver = new DirectSourceLinkResolver(),
     private readonly resolveAccessScopes: AccessScopeResolver = defaultAccessScopeResolver,
+    private readonly answerCache?: GroundedAnswerCache,
   ) {}
 
   async chat(
@@ -49,29 +60,30 @@ export class ChatService {
     request: ChatRequest,
     ownerId: string,
     requestId?: string,
+    reservedReplyId?: string,
   ): Promise<ChatResponse> {
     const session = await this.sessions.get(sessionId, ownerId);
     const webSearchEnabled = request.webSearchEnabled ?? session.settings.webSearchEnabled;
     let retrieval = emptyRetrieval(request.message);
-    let roadmapReference: { reference?: RoadmapNodeReference; sources: SourceProvenance[] } = {
-      sources: [],
-    };
+    let timing: ReturnType<typeof retrievalTiming> | undefined;
+    let roadmapReference: {
+      reference?: RoadmapNodeReference;
+      sources: SourceProvenance[];
+      relatedNodeIds: string[];
+    } = { sources: [], relatedNodeIds: [] };
     let pipelineFailure: AiFailure | undefined;
     let authorizedAccessScopes: string[] | undefined;
 
     try {
-      authorizedAccessScopes = await this.resolveAccessScopes(ownerId);
+      authorizedAccessScopes = requireAssistantScopes(await this.resolveAccessScopes(ownerId));
+      const start = performance.now();
       retrieval = await this.rag.retrieve(request.message, {
         webSearchEnabled,
         allowedAccessScopes: authorizedAccessScopes,
       });
+      timing = retrievalTiming(start, retrieval.agent);
     } catch (error) {
-      pipelineFailure = normalizeAiPipelineError(error, {
-        errorName: 'AiRetrievalError',
-        stage: 'retrieval',
-        retryable: true,
-        sanitizedMessage: 'Authorized onboarding retrieval failed.',
-      }).failure;
+      pipelineFailure = assistantStageFailure('retrieval', error);
     }
 
     const partialRetrievalFailure = retrievalTraceFailure(retrieval);
@@ -94,6 +106,8 @@ export class ChatService {
           session,
           request.referencedNodeId,
           authorizedAccessScopes ?? [],
+          ownerId,
+          request.message,
         );
       } catch (error) {
         pipelineFailure = normalizeAiPipelineError(error, {
@@ -110,7 +124,7 @@ export class ChatService {
     }
     const guideNodeIds = unique([
       ...(roadmapReference.reference ? [roadmapReference.reference.nodeId] : []),
-      ...findRelevantGuideNodeIds(session, request.message),
+      ...roadmapReference.relatedNodeIds,
     ]);
     const now = new Date().toISOString();
     const userMessage: ChatMessage = {
@@ -137,18 +151,18 @@ export class ChatService {
     } else {
       try {
         answer = await this.composeAnswer(
+          ownerId,
           session,
           request.message,
           retrieval.sources,
           guideNodeIds,
+          authorizedAccessScopes ?? [],
+          webSearchEnabled,
+          Boolean(partialRetrievalFailure || roadmapReference.reference),
+          timing,
         );
       } catch (error) {
-        const failure = normalizeAiPipelineError(error, {
-          errorName: 'AiProviderRequestError',
-          stage: 'provider_request',
-          retryable: true,
-          sanitizedMessage: 'The assistant provider request failed.',
-        }).failure;
+        const failure = assistantStageFailure('provider_request', error);
         await this.recordAiFailureSafely(failure, {
           operation: 'chat',
           userId: ownerId,
@@ -161,7 +175,7 @@ export class ChatService {
     const answerSources = selectAnswerSources(retrieval.sources, answer.citationSegments);
     const responseGuideNodeIds = answer.kind === 'answered' ? guideNodeIds : [];
     const assistantMessage: ChatMessage = {
-      id: randomUUID(),
+      id: reservedReplyId ?? randomUUID(),
       role: 'assistant',
       content: answer.content,
       createdAt: now,
@@ -179,6 +193,20 @@ export class ChatService {
     };
     session.chatHistory.push(userMessage, persistedAssistantMessage);
     const savedSession = await this.sessions.save(touchSession(session), ownerId);
+    // A slow answer may cross a publication or membership change. Reuse this
+    // final authorization snapshot for both the new answer and older messages.
+    const needsReview =
+      answerSources.length > 0 ||
+      savedSession.chatHistory.length > 2 ||
+      Object.keys(savedSession.guide.nodes).length > 0;
+    let deliveryScopes = authorizedAccessScopes ?? [];
+    if (needsReview) {
+      try {
+        deliveryScopes = await this.resolveAccessScopes(ownerId);
+      } catch {
+        deliveryScopes = [];
+      }
+    }
     let resolvedSources: ResolvedSourceSet;
     let sourceResolutionFailureRecorded = false;
     if (answerSources.length === 0) {
@@ -188,7 +216,8 @@ export class ChatService {
         resolvedSources = await this.sourceLinks.resolveSources(
           answerSources,
           ownerId,
-          authorizedAccessScopes,
+          deliveryScopes,
+          'delivery',
         );
       } catch (error) {
         const failure = normalizeAiPipelineError(error, {
@@ -222,17 +251,25 @@ export class ChatService {
         { operation: 'chat', userId: ownerId, requestId, sessionId },
       );
     }
-    const responseAssistantMessage: ChatMessage = {
-      ...assistantMessage,
-      sources: resolvedSources.sources,
-      ...(resolvedSources.status === 'unavailable'
-        ? { sourceLinkStatus: 'unavailable' as const }
-        : {}),
-    };
+    const responseAssistantMessage: ChatMessage =
+      resolvedSources.status === 'unavailable'
+        ? {
+            id: assistantMessage.id,
+            role: 'assistant',
+            createdAt: now,
+            content: materializeFailedAnswer().content,
+            sources: [],
+            citationSegments: [],
+            guideNodeIds: [],
+            sourceLinkStatus: 'unavailable',
+            usage: answer.usage,
+          }
+        : { ...assistantMessage, sources: resolvedSources.sources };
     const responseSession = await this.sourceLinks.hydrateSession(
       withAuthorizedResponseMessage(savedSession, responseAssistantMessage),
       ownerId,
-      authorizedAccessScopes,
+      deliveryScopes,
+      responseAssistantMessage.id,
     );
 
     if (answer.usage) {
@@ -244,12 +281,15 @@ export class ChatService {
       });
     }
 
+    const delivered =
+      responseSession.chatHistory.find((message) => message.id === responseAssistantMessage.id) ??
+      responseAssistantMessage;
     return {
-      message: responseAssistantMessage,
+      message: delivered,
       session: responseSession,
-      sources: resolvedSources.sources,
-      guideNodeIds: responseGuideNodeIds,
-      focusStepIds: assistantMessage.focusStepIds,
+      sources: delivered.sources ?? [],
+      guideNodeIds: delivered.guideNodeIds ?? [],
+      focusStepIds: delivered.focusStepIds,
       usage: answer.usage,
     };
   }
@@ -258,8 +298,35 @@ export class ChatService {
     session: OnboardingSession,
     nodeId: string | undefined,
     accessScopes: string[],
-  ): Promise<{ reference?: RoadmapNodeReference; sources: SourceProvenance[] }> {
-    if (!nodeId) return { sources: [] };
+    ownerId: string,
+    query: string,
+  ): Promise<{
+    reference?: RoadmapNodeReference;
+    sources: SourceProvenance[];
+    relatedNodeIds: string[];
+  }> {
+    // Projected nodes carry no embedded sources. They are usable only through
+    // the current publication lookup below, never as local matches.
+    const projected = projectedNodeIds(session.guide);
+    const matches = findRelevantGuideNodeIds(session, query, projected);
+    const localId = nodeId && !this.knowledgeMaps && !projected.has(nodeId) ? nodeId : undefined;
+    const candidates = unique([...matches, ...(localId ? [localId] : [])]);
+    const visible = new Map<string, GuideNode>();
+    await Promise.all(
+      candidates.map(async (id) => {
+        if (!Object.hasOwn(session.guide.nodes, id)) return;
+        const stored = session.guide.nodes[id]!;
+        const resolved = await this.sourceLinks.resolveSources(
+          stored.sources,
+          ownerId,
+          accessScopes,
+          'history',
+        );
+        if (resolved.status === 'ready') visible.set(id, { ...stored, sources: resolved.sources });
+      }),
+    );
+    const relatedNodeIds = matches.filter((id) => visible.has(id));
+    if (!nodeId) return { sources: [], relatedNodeIds };
 
     if (this.knowledgeMaps) {
       const map = await this.knowledgeMaps.getPublished(accessScopes);
@@ -267,30 +334,68 @@ export class ChatService {
       return {
         reference: { nodeId: node.id, title: node.title, summary: node.summary },
         sources: node.sources,
+        relatedNodeIds,
       };
     }
 
-    const node = session.guide.nodes[nodeId];
-    if (!node) return { sources: [] };
+    const node = visible.get(nodeId);
+    if (!node) return { sources: [], relatedNodeIds };
     return {
       reference: { nodeId: node.id, title: node.title, summary: node.summary },
       sources: node.sources,
+      relatedNodeIds,
     };
   }
 
   private async composeAnswer(
+    ownerId: string,
     session: OnboardingSession,
     prompt: string,
     sources: SourceProvenance[] = [],
     guideNodeIds: string[],
+    accessScopes: string[],
+    webSearchEnabled: boolean,
+    partialFailure: boolean,
+    timing: ReturnType<typeof retrievalTiming> | undefined,
   ): Promise<MaterializedAssistantAnswer> {
-    const modelAnswer = await this.answers.answer({
+    const memory =
+      this.answers.usesConversationHistory === false
+        ? undefined
+        : await readAssistantMemory(this.sessions, {
+            ownerId,
+            sessionId: session.id,
+            currentMessage: prompt,
+          });
+    const request = {
       prompt,
       sources,
-      chatHistory: session.chatHistory,
+      chatHistory: memory?.chatHistory,
       guideNodeIds,
-    });
-    return materializeProviderAnswer(modelAnswer, prompt, sources);
+    };
+    const companyFollowUp =
+      !sources.length &&
+      followsCompanyQuestion(prompt, memory?.chatHistory ?? [], session.chatHistory);
+    const generate = async () =>
+      materializeProviderAnswer(
+        await this.answers.answer(request),
+        prompt,
+        sources,
+        companyFollowUp,
+      );
+    if (!this.answerCache) return generate();
+    return this.answerCache.compose(
+      {
+        operation: 'chat',
+        retrieval: timing,
+        ownerId,
+        sessionId: session.id,
+        accessScopes,
+        webSearchEnabled,
+        partialFailure: bypassForAnswerContext(partialFailure, memory),
+      },
+      request,
+      generate,
+    );
   }
 
   private async recordAiFailureSafely(
@@ -337,9 +442,18 @@ function withAuthorizedResponseMessage(
 ): OnboardingSession {
   return {
     ...session,
-    chatHistory: session.chatHistory.map((message) =>
-      message.id === assistantMessage.id ? assistantMessage : message,
-    ),
+    chatHistory: session.chatHistory.map((message, index) => {
+      if (message.id === assistantMessage.id) return assistantMessage;
+      if (
+        assistantMessage.sourceLinkStatus === 'unavailable' &&
+        index === session.chatHistory.length - 2 &&
+        message.role === 'user'
+      ) {
+        const { id, role, content, createdAt } = message;
+        return { id, role, content, createdAt };
+      }
+      return message;
+    }),
   };
 }
 
@@ -366,14 +480,18 @@ function toPersistedSourceReferences(sources: SourceProvenance[]): SourceProvena
   }));
 }
 
-function findRelevantGuideNodeIds(session: OnboardingSession, query: string): string[] {
+function findRelevantGuideNodeIds(
+  session: OnboardingSession,
+  query: string,
+  projected: Set<string>,
+): string[] {
   const terms = query
     .toLowerCase()
     .split(/[^a-z0-9]+/)
     .filter(Boolean);
 
   return Object.values(session.guide.nodes)
-    .filter((node) => nodeMatchesTerms(node, terms))
+    .filter((node) => !projected.has(node.id) && nodeMatchesTerms(node, terms))
     .slice(0, 5)
     .map((node) => node.id);
 }
@@ -384,17 +502,6 @@ function emptyRetrieval(query: string): RetrievalContext {
     sources: [],
     knowledgeBaseSources: [],
     webSources: [],
-  };
-}
-
-function retrievalTraceFailure(retrieval: RetrievalContext): AiFailure | undefined {
-  const failedSteps = retrieval.agent?.steps.filter((step) => step.status === 'failed') ?? [];
-  if (failedSteps.length === 0) return undefined;
-  return {
-    errorName: 'AiRetrievalError',
-    stage: 'retrieval',
-    retryable: true,
-    sanitizedMessage: `${failedSteps.length} authorized retrieval step(s) failed.`,
   };
 }
 

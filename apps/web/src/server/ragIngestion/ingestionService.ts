@@ -1,16 +1,17 @@
+import { createHash } from 'node:crypto';
 import type { Prisma, PrismaClient } from '@/generated/prisma/client';
 import type { EmbeddingProvider } from '../embeddingService';
 import { buildCanonicalManifest } from './canonicalManifest';
 import { validateCandidate } from './candidateValidator';
 import { chunkDocument } from './chunker';
 import { acquireAndExtractSources, type SharePointCredentials } from './extractors';
+import { createIngestionBudget, HobbyIngestionLimit } from './ingestionBudget';
 import {
   embedKnowledgeChunks,
   loadReusableEmbeddings,
   writeKnowledgeChunks,
 } from './knowledgeChunkWriter';
 import {
-  ensureKnowledgeSource,
   holdSourceVersionForReview,
   loadCurrentSourceState,
   publishSourceVersion,
@@ -18,7 +19,7 @@ import {
   stageSourceVersion,
 } from './sourceVersionWriter';
 import type { ConnectorRuntimeOptions } from './sourceConnectors';
-import type { IngestionReport, IngestionSource } from './types';
+import type { IngestionReport, IngestionSource, PreviousSourceDocument } from './types';
 
 export interface IngestionExecutionOptions {
   runId?: string;
@@ -64,7 +65,9 @@ export class RagIngestionService {
 
     let candidateVersionId: string | undefined;
     try {
-      if (this.db) await ensureKnowledgeSource(this.db, source);
+      const budget = createIngestionBudget();
+      // Staging registers the source. Do not upsert stale settings before inspecting
+      // the published version, especially for a dry run or a conditional fetch.
       const previous = this.db
         ? await loadCurrentSourceState(this.db, source.id)
         : {
@@ -72,15 +75,21 @@ export class RagIngestionService {
             characterCount: 0,
             documents: [],
           };
-      const { acquisition, documents } = await acquireAndExtractSources(
-        source,
-        this.sharePointCredentials,
-        { previousDocuments: previous.documents },
-        execution.connectorOptions ?? this.connectorOptions,
-      );
-
-      if (acquisition.status === 'unchanged') {
-        await this.completeUnchangedRun(execution.runId, previous.manifestHash);
+      const acquire = (previousDocuments: PreviousSourceDocument[]) =>
+        acquireAndExtractSources(
+          source,
+          this.sharePointCredentials,
+          { previousDocuments },
+          { ...(execution.connectorOptions ?? this.connectorOptions), budget },
+        );
+      let { acquisition, documents } = await acquire(previous.documents);
+      let manifest =
+        acquisition.status === 'acquired' ? buildCanonicalManifest(documents) : undefined;
+      const unchanged =
+        acquisition.complete &&
+        (acquisition.status === 'unchanged' || manifest?.hash === previous.manifestHash);
+      if (unchanged && (await this.publishedIndexComplete(source, previous.sourceVersionId))) {
+        if (!dryRun) await this.completeUnchangedRun(execution.runId, previous.manifestHash);
         return {
           sourceId: source.id,
           status: 'unchanged',
@@ -93,27 +102,29 @@ export class RagIngestionService {
         };
       }
 
-      const manifest = buildCanonicalManifest(documents);
-      if (
-        acquisition.complete &&
-        previous.manifestHash &&
-        previous.manifestHash === manifest.hash
-      ) {
-        await this.completeUnchangedRun(execution.runId, manifest.hash);
-        return {
-          sourceId: source.id,
-          status: 'unchanged',
-          chunkCount: 0,
-          documentCount: manifest.documentCount,
-          characterCount: manifest.characterCount,
-          manifestHash: manifest.hash,
-          sourceVersionId: previous.sourceVersionId,
-          warnings: acquisition.warnings,
-        };
+      // A 304 only validates the upstream document. Retry once without its validators.
+      if (!manifest) {
+        try {
+          ({ acquisition, documents } = await acquire([]));
+        } catch (error) {
+          // Preserve the worker's existing retry policy for transient upstream failures.
+          if (error instanceof HobbyIngestionLimit || safeErrorCode(error).startsWith('upstream_'))
+            throw error;
+          throw reindexRequired('Check source access and full document availability.');
+        }
+        if (acquisition.status !== 'acquired' || !acquisition.complete || !documents.length) {
+          throw reindexRequired('Restore full source access.');
+        }
+        manifest = buildCanonicalManifest(documents);
       }
 
       const chunks = manifest.documents.flatMap((document) => chunkDocument(document));
+      budget?.checkChunks(chunks.length);
       const warnings = [...acquisition.warnings];
+      if (unchanged)
+        warnings.push(
+          'The published index is incomplete or could not be verified for this embedding profile.',
+        );
       if (documents.length > 1) warnings.push(`Acquired ${documents.length} source documents.`);
       if (!chunks.length) warnings.push('No indexable text was extracted.');
 
@@ -124,6 +135,14 @@ export class RagIngestionService {
         previous,
         acquisition.complete,
       );
+      const digest = chunkIdDigest(chunks.map((chunk) => chunk.id));
+      validation.summary.chunkIdDigest = digest;
+      // A dry run checks the same budget. Without a database, assume no cached vectors.
+      const preflight =
+        budget && this.db && validation.outcome !== 'invalid'
+          ? await loadReusableEmbeddings(this.db, this.embeddingProfile, chunks)
+          : undefined;
+      budget?.checkEmbeddings(chunks, preflight);
       if (dryRun) {
         return {
           sourceId: source.id,
@@ -137,6 +156,10 @@ export class RagIngestionService {
       }
 
       if (!this.db) throw new Error('DATABASE_URL is required for ingestion writes.');
+      if ((unchanged || budget) && previous.sourceVersionId) {
+        await this.assertRepairAllowed(source, previous.sourceVersionId);
+      }
+      budget?.checkTime();
       candidateVersionId = await stageSourceVersion(this.db, source, manifest, execution.runId);
       await this.updateRunProgress(execution.runId, {
         candidateVersionId,
@@ -151,14 +174,11 @@ export class RagIngestionService {
         throw new IngestionFailure('validation_failed', validation.reasons.join(', '));
       }
 
-      const reusableEmbeddings = await loadReusableEmbeddings(
-        this.db,
-        this.embeddingProfile,
-        chunks,
-      );
+      const reusableEmbeddings =
+        preflight ?? (await loadReusableEmbeddings(this.db, this.embeddingProfile, chunks));
       const embeddedChunks = await embedKnowledgeChunks(this.embeddings, chunks, {
         reusableEmbeddings,
-        concurrency: 4,
+        budget,
       });
       const embeddingCount = chunks.filter(
         (chunk) => !reusableEmbeddings.has(String(chunk.metadata.contentHash ?? '')),
@@ -169,9 +189,17 @@ export class RagIngestionService {
         source.id,
         embeddedChunks,
         candidateVersionId,
+        budget,
       );
       await this.updateRunProgress(execution.runId, { embeddingCount });
+      if (!(await this.indexMatches(source.id, candidateVersionId, chunks.length, digest))) {
+        throw reindexRequired('Check candidate chunk writes for the configured embedding profile.');
+      }
+      if ((unchanged || budget) && previous.sourceVersionId) {
+        await this.assertRepairAllowed(source, previous.sourceVersionId);
+      }
 
+      budget?.checkTime();
       if (validation.outcome === 'requires_review') {
         await holdSourceVersionForReview(
           this.db,
@@ -224,6 +252,88 @@ export class RagIngestionService {
         error: error instanceof Error ? error.message : 'Unknown ingestion error',
       };
     }
+  }
+
+  private async assertRepairAllowed(source: IngestionSource, versionId: string): Promise<void> {
+    const current = await this.db?.knowledgeSource.findUnique({
+      where: { id: source.id },
+      select: {
+        currentVersionId: true,
+        enabled: true,
+        accessScope: true,
+        publicationPolicy: true,
+        validationConfig: true,
+      },
+    });
+    const policy = current?.validationConfig;
+    const requiresReview =
+      policy &&
+      typeof policy === 'object' &&
+      !Array.isArray(policy) &&
+      policy.requireManualReview === true;
+    if (
+      !current?.enabled ||
+      current.currentVersionId !== versionId ||
+      current.accessScope !== source.accessScope ||
+      (current.publicationPolicy === 'manual_review' &&
+        source.publicationPolicy !== 'manual_review') ||
+      (requiresReview && !source.validation?.requireManualReview)
+    ) {
+      throw reindexRequired('Reload the current source, permissions and review policy.');
+    }
+  }
+
+  private async publishedIndexComplete(
+    source: IngestionSource,
+    sourceVersionId?: string,
+  ): Promise<boolean> {
+    if (!this.db || !sourceVersionId) return false;
+    const sourceId = source.id;
+    const version = await this.db.knowledgeSourceVersion.findFirst({
+      where: {
+        id: sourceVersionId,
+        sourceId,
+        status: 'published',
+        currentForSources: {
+          some: { id: sourceId, enabled: true, accessScope: source.accessScope },
+        },
+      },
+      select: { validationSummary: true },
+    });
+    if (!version) {
+      throw reindexRequired('Check the current published version and source permissions.');
+    }
+    const summary = version.validationSummary;
+    if (!summary || typeof summary !== 'object' || Array.isArray(summary)) return false;
+    const count = summary.chunkCount;
+    if (typeof count !== 'number' || !Number.isSafeInteger(count) || count <= 0) return false;
+    // Earlier publications recorded only the validated count. Never count another
+    // profile, a candidate, a superseded version or an unversioned snapshot.
+    if (summary.chunkIdDigest === undefined) {
+      const where = { sourceId, sourceVersionId, embeddingProfile: this.embeddingProfile };
+      return (await this.db.knowledgeChunk.count({ where })) === count;
+    }
+    return (
+      typeof summary.chunkIdDigest === 'string' &&
+      this.indexMatches(sourceId, sourceVersionId, count, summary.chunkIdDigest)
+    );
+  }
+
+  private async indexMatches(
+    sourceId: string,
+    sourceVersionId: string,
+    count: number,
+    digest: string,
+  ): Promise<boolean> {
+    if (!this.db) return false;
+    const where = { sourceId, sourceVersionId, embeddingProfile: this.embeddingProfile };
+    const rows = await this.db.knowledgeChunk.findMany({ where, select: { id: true } });
+    const prefix = sourceVersionId + ':';
+    return (
+      rows.length === count &&
+      rows.every(({ id }) => id.startsWith(prefix)) &&
+      chunkIdDigest(rows.map(({ id }) => id.slice(prefix.length))) === digest
+    );
   }
 
   private async completeUnchangedRun(
@@ -311,6 +421,17 @@ export class RagIngestionService {
   }
 }
 
+function chunkIdDigest(ids: string[]): string {
+  return createHash('sha256').update(ids.sort().join('\n')).digest('hex');
+}
+
+function reindexRequired(action: string): IngestionFailure {
+  return new IngestionFailure(
+    'reindex_required',
+    `Reindex required. ${action} Rerun versioned ingestion.`,
+  );
+}
+
 class IngestionFailure extends Error {
   constructor(
     readonly code: string,
@@ -321,6 +442,7 @@ class IngestionFailure extends Error {
 }
 
 function safeErrorCode(error: unknown): string {
+  if (error instanceof HobbyIngestionLimit) return 'hobby_ingestion_limit';
   if (error instanceof IngestionFailure) return error.code;
   const message = error instanceof Error ? error.message.toLowerCase() : '';
   if (message.includes('status 429')) return 'upstream_rate_limited';

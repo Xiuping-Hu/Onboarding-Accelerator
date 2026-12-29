@@ -1,13 +1,16 @@
 import type { ChatMessage, GuideStep } from '@onboarding/shared';
+import { useRef } from 'react';
 import { Button } from '@/components/ui/button';
 import { AgentChatHeader } from './AgentChatHeader';
 import { AgentComposer } from './AgentComposer';
 import { AgentThread } from './AgentThread';
+import { ImportedDraft, type PendingDraft } from './ImportedDraft';
 import { useAssistantTypingMessage } from './useAssistantTypingMessage';
 
 export function AgentChatDrawer({
   isRunning,
   canSend,
+  draft,
   messages,
   onAddReference,
   onMinimize,
@@ -18,6 +21,7 @@ export function AgentChatDrawer({
   userLabel,
 }: {
   canSend: boolean;
+  draft: PendingDraft | null;
   isRunning: boolean;
   messages: ChatMessage[];
   onAddReference: () => void;
@@ -28,6 +32,7 @@ export function AgentChatDrawer({
   referencedStep: GuideStep | null;
   userLabel: string;
 }) {
+  const inputRef = useRef<HTMLTextAreaElement>(null);
   const { finishTyping, messageById, typingMessageId } = useAssistantTypingMessage(
     messages,
     isRunning,
@@ -43,21 +48,25 @@ export function AgentChatDrawer({
           typingMessageId={typingMessageId}
           userLabel={userLabel}
         />
-        <div className="flex flex-wrap gap-1.5" aria-label="Suggested questions">
-          {suggestedQuestions.map((question) => (
-            <Button
-              className="h-auto min-w-0 max-w-full overflow-hidden border-indigo-100 bg-white px-2 py-1.5 text-left text-[11px] font-semibold text-indigo-700 text-ellipsis hover:border-indigo-300 hover:bg-indigo-50 max-md:w-full max-md:whitespace-normal"
-              disabled={isRunning || !canSend}
-              key={question}
-              onClick={() => void onSendSuggestion(question)}
-              size="sm"
-              type="button"
-              variant="outline"
-            >
-              {question}
-            </Button>
-          ))}
-        </div>
+        {draft ? (
+          <ImportedDraft draft={draft} inputRef={inputRef} />
+        ) : (
+          <div className="flex flex-wrap gap-1.5" aria-label="Suggested questions">
+            {suggestedQuestions.map((question) => (
+              <Button
+                className="h-auto min-w-0 max-w-full overflow-hidden border-indigo-100 bg-white px-2 py-1.5 text-left text-[11px] font-semibold text-indigo-700 text-ellipsis hover:border-indigo-300 hover:bg-indigo-50 max-md:w-full max-md:whitespace-normal"
+                disabled={isRunning || !canSend}
+                key={question}
+                onClick={() => void onSendSuggestion(question)}
+                size="sm"
+                type="button"
+                variant="outline"
+              >
+                {question}
+              </Button>
+            ))}
+          </div>
+        )}
         <div className="grid min-w-0 gap-2 border-t border-workspace-border bg-white pt-2.5">
           {isRunning ? (
             <div
@@ -69,6 +78,7 @@ export function AgentChatDrawer({
             </div>
           ) : null}
           <AgentComposer
+            inputRef={inputRef}
             onAddReference={onAddReference}
             onRemoveReference={onRemoveReference}
             referenceCandidate={referenceCandidate}

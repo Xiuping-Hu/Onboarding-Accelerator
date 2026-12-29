@@ -4,12 +4,15 @@ import {
   ASSISTANT_FAILURE_RESPONSE,
   UNSUPPORTED_INFORMATION_RESPONSE,
 } from '../../../lib/assistantResponsePolicy';
-import type { AiFailure } from '../../core/errors/aiFailure';
 import type { LogService } from '../../logService';
 import type { SessionRepository } from '../../sessionRepository';
-import type { RagRetriever } from '../rag/rag.service';
+import type { RagRetriever, RetrievalContext } from '../rag/rag.service';
 import {
   CompletedPhaseSchema,
+  coversCompletedPhases,
+  MAX_CORRECTIONS,
+  MAX_RETRIES,
+  outputPartition,
   PlanPartitionOutputSchema,
   PlanResumeSchema,
   PlanSuspendSchema,
@@ -25,11 +28,14 @@ import {
   WORKFLOW_VERSION,
   type EvidenceReference,
   type FailurePacket,
+  type PlanPhase,
+  type PlanningData,
   type WorkflowOutput,
   type WorkflowRequestContext,
 } from './ragWorkflow.contracts';
 import {
   buildPlan,
+  canCorrectPhase,
   correctPlanPhase,
   makeChoice,
   setGoal,
@@ -41,7 +47,13 @@ import {
   refineInput,
   sha256,
 } from './ragWorkflow.refinement';
-import { WorkflowToolError, type WorkflowToolRegistry } from './ragWorkflow.tools';
+import {
+  policyError,
+  recordAiFailureSafely,
+  retrieveWorkflowEvidence,
+  WorkflowToolError,
+  type WorkflowToolRegistry,
+} from './ragWorkflow.tools';
 
 export interface WorkflowAuditInput {
   runId: string;
@@ -74,6 +86,94 @@ export interface RagWorkflowDependencies {
 }
 
 export function createRagWorkflows(dependencies: RagWorkflowDependencies) {
+  // Pass a plan's read once to its first tool attempt. Keeping the body on
+  // RequestContext would serialize it into Mastra snapshots. Retrying a tool
+  // must re-read the source even when the actor and grants have not changed.
+  const plannedEvidence = new WeakMap<object, { key: string; retrieval: RetrievalContext }>();
+  async function retrieve(
+    stage: 'plan' | 'execute',
+    requestContext: object,
+    runId: string,
+    actor: WorkflowRequestContext,
+    query: string,
+    webSearchEnabled: boolean,
+  ) {
+    const key = JSON.stringify([
+      runId,
+      actor.actorId,
+      actor.actorRole,
+      actor.requestId,
+      [...actor.accessScopes].sort(),
+      webSearchEnabled,
+      query,
+    ]);
+    const planned = plannedEvidence.get(requestContext);
+    plannedEvidence.delete(requestContext);
+    if (stage === 'execute' && planned?.key === key) return planned.retrieval;
+    const retrieval = await retrieveWorkflowEvidence(dependencies.rag, query, {
+      accessScopes: actor.accessScopes,
+      webSearchEnabled,
+    });
+    if (stage === 'plan') plannedEvidence.set(requestContext, { key, retrieval });
+    return retrieval;
+  }
+
+  async function checkEvidence(
+    inputData: PlanningData,
+    requestContext: Parameters<typeof actorContext>[0],
+    runId: string,
+    query: string,
+  ): Promise<PlanningData> {
+    const original = actorContext(requestContext);
+    let retries = inputData.retries ?? 0;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const actor = await refreshActor(dependencies, original);
+        checkPermission(
+          dependencies.tools,
+          { toolId: 'grounded-answer', approval: 'none', impact: 'read_only' },
+          actor,
+        );
+        const retrieval = await retrieve(
+          'plan',
+          requestContext,
+          runId,
+          actor,
+          query,
+          inputData.input.webSearchEnabled,
+        );
+        const evidence = retrieval.sources.map(toEvidenceReference);
+        await safeAudit(dependencies, {
+          runId,
+          actorUserId: actor.actorId,
+          eventType: 'context.retrieved',
+          partition: 'plan',
+          stepId: 'check-context',
+          evidenceRefs: evidence.map((item) => item.id),
+          metadata: { count: evidence.length },
+        });
+        return { ...inputData, retries, evidence };
+      } catch (error) {
+        if (isTransient(error) && attempt < MAX_RETRIES) {
+          retries++;
+          continue;
+        }
+        await logToolFailure(dependencies, error, original, inputData.input.sessionId);
+        const contextFailure = failurePacket(error, {
+          runId,
+          partition: 'plan',
+          planRevision: 0,
+          phaseId: 'phase-grounded-answer',
+          phaseRevision: 0,
+          inputHash: sha256(query),
+          completedPhaseIds: [],
+          evidenceRefs: [],
+        });
+        return { ...inputData, retries, evidence: [], contextFailure };
+      }
+    }
+  }
+
   const resolveInput = createStep({
     id: 'resolve-input',
     inputSchema: WorkflowStartInputSchema,
@@ -107,9 +207,16 @@ export function createRagWorkflows(dependencies: RagWorkflowDependencies) {
     suspendSchema: RefinementSuspendSchema,
     resumeSchema: RefinementResumeSchema,
     requestContextSchema: WorkflowRequestContextSchema,
-    execute: async ({ inputData, requestContext, resumeData, suspend, runId }) => {
+    execute: async ({ inputData, requestContext, resumeData, suspend, runId, setState }) => {
       if (inputData.refined.status === 'ready') return inputData;
       const actor = actorContext(requestContext);
+      if (!resumeData || inputData.refined.revision >= 3) {
+        await setState({
+          workflowVersion: WORKFLOW_VERSION,
+          currentPartition: 'refinement',
+          status: 'suspended',
+        });
+      }
       if (!resumeData) {
         const questions = clarificationQuestions(inputData.refined);
         await safeAudit(dependencies, {
@@ -186,7 +293,12 @@ export function createRagWorkflows(dependencies: RagWorkflowDependencies) {
     inputSchema: RefinementPartitionOutputSchema,
     outputSchema: PlanningDataSchema,
     requestContextSchema: WorkflowRequestContextSchema,
-    execute: async ({ inputData, requestContext, runId }) => {
+    execute: async ({ inputData, requestContext, runId, setState }) => {
+      await setState({
+        workflowVersion: WORKFLOW_VERSION,
+        currentPartition: 'plan',
+        status: 'running',
+      });
       const actor = actorContext(requestContext);
       const goal = setGoal(inputData.refined);
       await safeAudit(dependencies, {
@@ -211,27 +323,9 @@ export function createRagWorkflows(dependencies: RagWorkflowDependencies) {
     inputSchema: PlanningDataSchema,
     outputSchema: PlanningDataSchema,
     requestContextSchema: WorkflowRequestContextSchema,
-    retries: 2,
     execute: async ({ inputData, requestContext, runId }) => {
-      if (inputData.refined.intent === 'answer') {
-        return { ...inputData, evidence: [] };
-      }
-      const actor = actorContext(requestContext);
-      const retrieval = await dependencies.rag.retrieve(inputData.refined.canonicalRequest, {
-        webSearchEnabled: inputData.input.webSearchEnabled,
-        allowedAccessScopes: actor.accessScopes,
-      });
-      const evidence = retrieval.sources.map(toEvidenceReference);
-      await safeAudit(dependencies, {
-        runId,
-        actorUserId: actor.actorId,
-        eventType: 'context.retrieved',
-        partition: 'plan',
-        stepId: 'check-context',
-        evidenceRefs: evidence.map((item) => item.id),
-        metadata: { count: evidence.length, scopes: actor.accessScopes },
-      });
-      return { ...inputData, evidence };
+      if (!requiresPlanningEvidence(inputData)) return inputData;
+      return checkEvidence(inputData, requestContext, runId, inputData.refined.canonicalRequest);
     },
   });
 
@@ -284,8 +378,17 @@ export function createRagWorkflows(dependencies: RagWorkflowDependencies) {
     execute: async ({ inputData, requestContext, runId }) => {
       if (!inputData.failure) return inputData;
       if (!inputData.plan) throw new Error('A plan is required for phase correction.');
-      if (inputData.correctionCount >= 3) {
+      if (inputData.correctionCount >= MAX_CORRECTIONS) {
         throw new Error('The phase correction limit was reached.');
+      }
+      const ledger = inputData.completedPhases ?? [];
+      const completed = inputData.failure.completedPhaseIds;
+      if (
+        inputData.failure.runId !== runId ||
+        ledger.length !== completed.length ||
+        ledger.some((phase) => !completed.includes(phase.phaseId))
+      ) {
+        throw new Error('The phase correction requires a matching snapshot.');
       }
       const actor = actorContext(requestContext);
       const previousHash = inputData.plan.planHash;
@@ -319,14 +422,23 @@ export function createRagWorkflows(dependencies: RagWorkflowDependencies) {
     suspendSchema: PlanSuspendSchema,
     resumeSchema: PlanResumeSchema,
     requestContextSchema: WorkflowRequestContextSchema,
-    execute: async ({ inputData, requestContext, resumeData, suspend, runId }) => {
+    execute: async ({ inputData, requestContext, resumeData, suspend, runId, setState }) => {
       if (!inputData.plan) throw new Error('Plan checkpoint requires a plan.');
       const actor = actorContext(requestContext);
       let plan = validatePlan(inputData.plan);
+      const pause = async (payload: Parameters<typeof suspend>[0]) => {
+        await setState({
+          workflowVersion: WORKFLOW_VERSION,
+          currentPartition: 'plan',
+          status: 'suspended',
+        });
+        return suspend(payload);
+      };
 
-      if (!plan.contextAssessment.sufficient && inputData.refined.intent !== 'answer') {
+      if (inputData.contextFailure) return { ...inputData, plan };
+      if (!plan.contextAssessment.sufficient && requiresPlanningEvidence(inputData)) {
         if (!resumeData?.clarification) {
-          return suspend({
+          return pause({
             step: 'plan-checkpoint',
             reasonCode: 'missing_evidence',
             questions: [
@@ -335,16 +447,12 @@ export function createRagWorkflows(dependencies: RagWorkflowDependencies) {
             planRevision: plan.revision,
           });
         }
-        const retrieval = await dependencies.rag.retrieve(
-          `${inputData.refined.canonicalRequest} ${resumeData.clarification}`,
-          {
-            webSearchEnabled: inputData.input.webSearchEnabled,
-            allowedAccessScopes: actor.accessScopes,
-          },
-        );
-        const evidence = retrieval.sources.map(toEvidenceReference);
+        const canonicalRequest = `${inputData.refined.canonicalRequest} ${resumeData.clarification}`;
+        inputData = await checkEvidence(inputData, requestContext, runId, canonicalRequest);
+        if (inputData.contextFailure) return { ...inputData, plan };
+        const evidence = inputData.evidence;
         if (!evidence.length) {
-          return suspend({
+          return pause({
             step: 'plan-checkpoint',
             reasonCode: 'missing_evidence',
             questions: [
@@ -353,14 +461,19 @@ export function createRagWorkflows(dependencies: RagWorkflowDependencies) {
             planRevision: plan.revision,
           });
         }
-        const goal = inputData.goal ?? setGoal(inputData.refined);
+        inputData = { ...inputData, refined: { ...inputData.refined, canonicalRequest } };
+        const goal = setGoal(inputData.refined);
         const choice = makeChoice(inputData.refined, evidence);
-        plan = buildPlan(inputData.refined, goal, evidence, choice);
+        plan = validatePlan(buildPlan(inputData.refined, goal, evidence, choice));
       }
 
-      const approvalRequired = plan.phases.some((phase) => phase.approval !== 'none');
+      const approvalRequired = plan.phases.some(
+        (phase) =>
+          phase.approval !== 'none' &&
+          !inputData.completedPhases?.some((item) => item.phaseId === phase.phaseId),
+      );
       if (approvalRequired && resumeData?.approved !== true) {
-        return suspend({
+        return pause({
           step: 'plan-checkpoint',
           reasonCode: 'approval_required',
           questions: ['Approve the checked plan before the workflow invokes its protected tool.'],
@@ -382,6 +495,8 @@ export function createRagWorkflows(dependencies: RagWorkflowDependencies) {
         input: inputData.input,
         refined: inputData.refined,
         plan,
+        completedPhases: inputData.completedPhases,
+        retries: inputData.retries,
         correctionCount: inputData.correctionCount,
       };
     },
@@ -407,36 +522,68 @@ export function createRagWorkflows(dependencies: RagWorkflowDependencies) {
     inputSchema: PlanPartitionOutputSchema,
     outputSchema: RunDataSchema,
     requestContextSchema: WorkflowRequestContextSchema,
-    execute: async ({ inputData, requestContext }) => {
-      const actor = await refreshActor(dependencies, actorContext(requestContext));
-      for (const phase of inputData.plan.phases) {
-        const definition = dependencies.tools.definition(phase.toolId);
-        if (!definition) throw new Error(`Unknown workflow tool: ${phase.toolId}`);
-        if (!definition.allowedRoles.includes(actor.actorRole)) {
-          throw new WorkflowToolError(
-            'authorization',
-            'tool_role_forbidden',
-            'The current account cannot execute the plan.',
-          );
+    execute: async ({ inputData, requestContext, runId, setState }) => {
+      await setState({
+        workflowVersion: WORKFLOW_VERSION,
+        currentPartition: 'run',
+        status: 'running',
+      });
+      const plan = validatePlan(inputData.plan);
+      const completedPhases = inputData.completedPhases ?? [];
+      const ids = new Set(completedPhases.map((item) => item.phaseId));
+      for (const item of completedPhases) {
+        const phase = plan.phases.find((candidate) => candidate.phaseId === item.phaseId);
+        if (
+          !phase ||
+          phase.phaseRevision !== item.phaseRevision ||
+          ids.size !== completedPhases.length ||
+          item.idempotencyKey !== `${runId}:${item.phaseId}:${item.phaseRevision}` ||
+          phase.dependsOn.some((id) => !ids.has(id))
+        ) {
+          throw new Error('Invalid completed phase ledger.');
+        }
+      }
+      let failedPhase = inputData.contextFailure;
+      const pending = plan.phases.filter((phase) => !ids.has(phase.phaseId));
+      if (!failedPhase && pending.length) {
+        const actor = actorContext(requestContext);
+        let current = pending[0]!;
+        try {
+          const refreshed = await refreshActor(dependencies, actor, completedPhases);
+          for (const phase of pending) {
+            current = phase;
+            checkPermission(dependencies.tools, phase, refreshed);
+          }
+        } catch (error) {
+          failedPhase = failurePacket(error, {
+            runId,
+            planRevision: plan.revision,
+            phaseId: current.phaseId,
+            phaseRevision: current.phaseRevision,
+            inputHash: sha256(JSON.stringify(current.input)),
+            completedPhaseIds: [...ids],
+            evidenceRefs: current.evidenceRefs,
+          });
         }
       }
       return RunDataSchema.parse({
         ...inputData,
-        completedPhases: [],
-        outputSummaries: [],
-        status: 'running',
+        plan,
+        completedPhases,
+        outputSummaries: completedPhases.map((phase) => phase.summary),
+        failedPhase,
+        status: failedPhase ? 'failed' : 'running',
       });
     },
   });
 
-  const executePhaseRetries = 2;
   const executePhase = createStep({
     id: 'execute-phase',
     inputSchema: RunDataSchema,
     outputSchema: RunDataSchema,
     requestContextSchema: WorkflowRequestContextSchema,
-    retries: executePhaseRetries,
-    execute: async ({ inputData, requestContext, runId, retryCount }) => {
+    retries: 0,
+    execute: async ({ inputData, requestContext, runId }) => {
       if (inputData.status !== 'running') return inputData;
       const completedIds = new Set(inputData.completedPhases.map((phase) => phase.phaseId));
       const phase = inputData.plan.phases.find(
@@ -451,21 +598,24 @@ export function createRagWorkflows(dependencies: RagWorkflowDependencies) {
         });
       }
 
-      const actor = await refreshActor(dependencies, actorContext(requestContext));
+      const original = actorContext(requestContext);
+      const retryCount = inputData.attempt;
       const idempotencyKey = `${runId}:${phase.phaseId}:${phase.phaseRevision}`;
-      await safeAudit(dependencies, {
-        runId,
-        actorUserId: actor.actorId,
-        eventType: retryCount > 0 ? 'phase.retried' : 'phase.started',
-        partition: 'run',
-        stepId: 'execute-phase',
-        phaseId: phase.phaseId,
-        planRevision: inputData.plan.revision,
-        inputHash: sha256(JSON.stringify(phase.input)),
-        metadata: { retryCount, idempotencyKey },
-      });
-
       try {
+        const actor = await refreshActor(dependencies, original, inputData.completedPhases);
+        checkPermission(dependencies.tools, phase, actor);
+        await safeAudit(dependencies, {
+          runId,
+          actorUserId: actor.actorId,
+          eventType: retryCount > 0 ? 'phase.retried' : 'phase.started',
+          partition: 'run',
+          stepId: 'execute-phase',
+          phaseId: phase.phaseId,
+          planRevision: inputData.plan.revision,
+          inputHash: sha256(JSON.stringify(phase.input)),
+          metadata: { retryCount, idempotencyKey },
+        });
+
         const result = await dependencies.tools.execute(phase.toolId, phase.input, {
           runId,
           sessionId: inputData.input.sessionId,
@@ -476,7 +626,22 @@ export function createRagWorkflows(dependencies: RagWorkflowDependencies) {
           accessScopes: actor.accessScopes,
           webSearchEnabled: inputData.input.webSearchEnabled,
           idempotencyKey,
-          approved: phase.approval === 'none',
+          approved: false,
+          requireEvidence: inputData.refined.intent !== 'answer',
+          refreshScopes: async () => {
+            const current = await refreshActor(dependencies, original, inputData.completedPhases);
+            checkPermission(dependencies.tools, phase, current);
+            return current.accessScopes;
+          },
+          retrieve: (query) =>
+            retrieve(
+              'execute',
+              requestContext,
+              runId,
+              actor,
+              query,
+              inputData.input.webSearchEnabled,
+            ),
         });
         const outputHash = sha256(JSON.stringify(result.output));
         const completed = CompletedPhaseSchema.parse({
@@ -484,6 +649,8 @@ export function createRagWorkflows(dependencies: RagWorkflowDependencies) {
           phaseRevision: phase.phaseRevision,
           idempotencyKey,
           outputHash,
+          accessScopes: actor.accessScopes,
+          unsupported: result.unsupported,
           summary: result.summary,
           evidenceRefs: result.evidenceRefs,
         });
@@ -502,24 +669,23 @@ export function createRagWorkflows(dependencies: RagWorkflowDependencies) {
         return RunDataSchema.parse({
           ...inputData,
           completedPhases,
+          attempt: 0,
           outputSummaries: [...inputData.outputSummaries, result.summary],
           status: completedPhases.length === inputData.plan.phases.length ? 'completed' : 'running',
         });
       } catch (error) {
         if (
-          error instanceof WorkflowToolError &&
-          error.failureClass === 'transient' &&
-          retryCount < executePhaseRetries
+          isTransient(error) &&
+          phase.retryPolicy === 'transient_only' &&
+          phase.impact === 'read_only' &&
+          phase.approval === 'none' &&
+          retryCount < MAX_RETRIES
         ) {
-          throw error;
+          // The existing Mastra loop checkpoints the attempt without throwing
+          // provider errors or sharing retry counters across phases.
+          return { ...inputData, attempt: retryCount + 1, retries: inputData.retries + 1 };
         }
-        if (error instanceof WorkflowToolError && error.aiFailure) {
-          await recordAiFailureSafely(dependencies.logs, error.aiFailure, {
-            userId: actor.actorId,
-            requestId: actor.requestId,
-            sessionId: inputData.input.sessionId,
-          });
-        }
+        await logToolFailure(dependencies, error, original, inputData.input.sessionId);
         const failure = failurePacket(error, {
           runId,
           planRevision: inputData.plan.revision,
@@ -531,7 +697,7 @@ export function createRagWorkflows(dependencies: RagWorkflowDependencies) {
         });
         await safeAudit(dependencies, {
           runId,
-          actorUserId: actor.actorId,
+          actorUserId: original.actorId,
           eventType: 'phase.failed',
           partition: 'run',
           stepId: 'execute-phase',
@@ -544,7 +710,7 @@ export function createRagWorkflows(dependencies: RagWorkflowDependencies) {
           ...inputData,
           failedPhase: failure,
           status:
-            failure.failureClass === 'plan_defect' || failure.failureClass === 'verification'
+            canCorrectPhase(phase, failure) && inputData.correctionCount < MAX_CORRECTIONS
               ? 'needs_correction'
               : 'failed',
         });
@@ -557,8 +723,8 @@ export function createRagWorkflows(dependencies: RagWorkflowDependencies) {
     inputSchema: RunDataSchema,
     outputSchema: WorkflowOutputSchema,
     requestContextSchema: WorkflowRequestContextSchema,
-    execute: async ({ inputData, runId }) =>
-      WorkflowOutputSchema.parse({
+    execute: async ({ inputData, runId, setState }) => {
+      const output = WorkflowOutputSchema.parse({
         runId,
         status:
           inputData.status === 'completed'
@@ -567,18 +733,28 @@ export function createRagWorkflows(dependencies: RagWorkflowDependencies) {
               ? 'needs_correction'
               : 'failed',
         summary:
-          inputData.outputSummaries.join('\n\n') ||
-          inputData.failedPhase?.safeMessage ||
-          'The workflow did not produce a result.',
+          inputData.status === 'completed'
+            ? inputData.outputSummaries.join('\n\n')
+            : (inputData.failedPhase?.safeMessage ?? ASSISTANT_FAILURE_RESPONSE),
         refined: inputData.refined,
         plan: inputData.plan,
         completedPhaseIds: inputData.completedPhases.map((phase) => phase.phaseId),
-        evidenceRefs: [
-          ...new Set(inputData.completedPhases.flatMap((phase) => phase.evidenceRefs)),
-        ],
+        completedPhases: inputData.completedPhases,
+        retries: inputData.retries,
+        evidenceRefs:
+          inputData.failedPhase?.failureClass === 'authorization'
+            ? []
+            : [...new Set(inputData.completedPhases.flatMap((phase) => phase.evidenceRefs))],
         corrections: inputData.correctionCount,
         ...(inputData.failedPhase ? { failure: inputData.failedPhase } : {}),
-      }),
+      });
+      await setState({
+        workflowVersion: WORKFLOW_VERSION,
+        currentPartition: outputPartition(output),
+        status: output.status === 'needs_correction' ? 'running' : output.status,
+      });
+      return output;
+    },
   });
 
   const runWorkflow = createWorkflow({
@@ -631,26 +807,51 @@ export function createRagWorkflows(dependencies: RagWorkflowDependencies) {
   };
 }
 
-async function recordAiFailureSafely(
-  logs: LogService,
-  failure: AiFailure,
-  context: { userId: string; requestId: string; sessionId: string },
-): Promise<void> {
-  try {
-    await logs.recordAiFailure({
-      ...failure,
-      operation: 'chat',
-      ...context,
-    });
-  } catch {
-    console.error(
-      JSON.stringify({
-        event: 'ai.failure_log.write_failed',
-        errorName: failure.errorName,
-        operation: 'chat',
-      }),
+function requiresPlanningEvidence({ refined }: Pick<PlanningData, 'refined'>) {
+  return refined.intent === 'draft' || refined.intent === 'execute';
+}
+
+function isTransient(error: unknown) {
+  return (
+    error instanceof WorkflowToolError &&
+    error.failureClass === 'transient' &&
+    error.aiFailure?.retryable !== false
+  );
+}
+
+function checkPermission(
+  tools: WorkflowToolRegistry,
+  phase: Pick<PlanPhase, 'toolId' | 'impact' | 'approval'>,
+  actor: WorkflowRequestContext,
+) {
+  const definition = tools.definition(phase.toolId);
+  if (!definition)
+    throw new WorkflowToolError('plan_defect', 'unknown_tool', ASSISTANT_FAILURE_RESPONSE);
+  if (
+    !definition.allowedRoles.includes(actor.actorRole) ||
+    (phase.approval === 'admin' && actor.actorRole !== 'admin')
+  ) {
+    throw new WorkflowToolError('authorization', 'tool_role_forbidden', ASSISTANT_FAILURE_RESPONSE);
+  }
+  // The v1 interactive registry is read-only. A stale or mislabeled plan
+  // must never act as approval for an adapter with side effects.
+  if (definition.impact !== 'read_only' || phase.impact !== definition.impact) {
+    throw new WorkflowToolError(
+      'authorization',
+      'tool_impact_forbidden',
+      ASSISTANT_FAILURE_RESPONSE,
     );
   }
+}
+
+async function logToolFailure(
+  dependencies: RagWorkflowDependencies,
+  error: unknown,
+  actor: WorkflowRequestContext,
+  sessionId: string,
+): Promise<void> {
+  if (!(error instanceof WorkflowToolError) || !error.aiFailure) return;
+  await recordAiFailureSafely(dependencies.logs, error.aiFailure, { ...actor, sessionId });
 }
 
 function actorContext(requestContext: {
@@ -684,13 +885,14 @@ function failurePacket(
   error: unknown,
   base: Omit<FailurePacket, 'failureClass' | 'errorCode' | 'safeMessage'>,
 ): FailurePacket {
-  if (error instanceof WorkflowToolError) {
+  const classified = policyError(error);
+  if (classified) {
     return {
       ...base,
-      failureClass: error.failureClass,
-      errorCode: error.code,
+      failureClass: classified.failureClass,
+      errorCode: classified.code,
       safeMessage:
-        error.failureClass === 'context_gap'
+        classified.failureClass === 'context_gap'
           ? UNSUPPORTED_INFORMATION_RESPONSE
           : ASSISTANT_FAILURE_RESPONSE,
     };
@@ -709,16 +911,32 @@ async function safeAudit(
 ): Promise<void> {
   try {
     await dependencies.audit?.(event);
-  } catch (error) {
-    console.error('Failed to persist RAG workflow audit event.', error);
+  } catch {
+    console.error('Failed to persist RAG workflow audit event.');
   }
 }
 
 async function refreshActor(
   dependencies: RagWorkflowDependencies,
   actor: WorkflowRequestContext,
+  completed?: WorkflowOutput['completedPhases'],
 ): Promise<WorkflowRequestContext> {
-  return dependencies.refreshAuthorization
-    ? WorkflowRequestContextSchema.parse(await dependencies.refreshAuthorization(actor))
-    : actor;
+  try {
+    const refreshed = dependencies.refreshAuthorization
+      ? WorkflowRequestContextSchema.parse(await dependencies.refreshAuthorization({ ...actor }))
+      : actor;
+    if (
+      refreshed.actorId === actor.actorId &&
+      refreshed.requestId === actor.requestId &&
+      coversCompletedPhases(refreshed.accessScopes, completed)
+    )
+      return refreshed;
+  } catch {
+    // A failed lookup cannot grant or retain permissions from a snapshot.
+  }
+  throw new WorkflowToolError(
+    'authorization',
+    'authorization_refresh_failed',
+    ASSISTANT_FAILURE_RESPONSE,
+  );
 }

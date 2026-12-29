@@ -1,0 +1,11 @@
+{"id":"network-setup","title":"Remote access","text":"# Virtual private network\n\nOpen the desktop client and select the company gateway."}
+{"id":"sign-in","title":"Account security","text":"# Single sign on\n\nUse the company email address to sign in to the identity dashboard."}
+{"id":"verification","title":"Account security","text":"# Multi factor authentication\n\nPair the authenticator app with the QR code on the identity dashboard."}
+{"id":"leave-request","title":"People handbook","text":"# Paid time off\n\nSubmit holiday dates through the leave calendar for approval."}
+{"id":"benefits-enrolment","title":"People handbook","text":"# Human resources\n\nSend completed benefits forms to the people office."}
+{"id":"laptop-collection","title":"Equipment collection","text":"# Laptop pickup\n\nCollect a laptop from the equipment desk at reception."}
+{"id":"mileage-claims","title":"Travel expenses","text":"# Mileage reimbursement\n\nAttach a travel receipt when filing a mileage claim."}
+{"id":"orientation","title":"Day one","text":"# Welcome meeting\n\nThe orientation session begins in the training room."}
+{"id":"badge-reception","title":"Building access","text":"# Badge collection\n\nCollect the badge at reception.","edition":"initial"}
+{"id":"badge-kiosk","title":"Building access","text":"# Badge collection\n\nCollect the badge at the lobby kiosk.","edition":"updated"}
+{"id":"payroll-review","title":"Payroll controls","text":"# Salary adjustments\n\nSupervisors approve salary adjustments through the payroll portal.","audience":"managers"}

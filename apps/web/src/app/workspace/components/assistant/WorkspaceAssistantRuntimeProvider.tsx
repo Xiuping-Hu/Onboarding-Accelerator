@@ -1,7 +1,7 @@
 import { AssistantRuntimeProvider, useExternalStoreRuntime } from '@assistant-ui/react';
 import type { AppendMessage, ExternalStoreThreadListAdapter } from '@assistant-ui/react';
 import type { ChatMessage, OnboardingSession } from '@onboarding/shared';
-import type { ReactNode } from 'react';
+import { type ReactNode, useEffect, useRef } from 'react';
 import {
   getAppendMessageText,
   toAssistantMessage,
@@ -54,6 +54,29 @@ export function WorkspaceAssistantRuntimeProvider({
       }
     },
   });
+
+  // The external-store runtime creates a new composer whenever the thread changes.
+  // Keep only unsent text in memory, and forget it when its chat is deleted.
+  const drafts = useRef(new Map<string, string>());
+  useEffect(() => {
+    if (!activeSessionId || runtime.threads.getState().mainThreadId !== activeSessionId) return;
+    const bySession = drafts.current;
+    const draft = bySession.get(activeSessionId);
+    if (draft && !runtime.thread.composer.getState().text) runtime.thread.composer.setText(draft);
+    bySession.delete(activeSessionId);
+    return () => {
+      if (runtime.threads.getState().mainThreadId !== activeSessionId) return;
+      const text = runtime.thread.composer.getState().text;
+      if (text) bySession.set(activeSessionId, text);
+    };
+  }, [activeSessionId, runtime]);
+
+  useEffect(() => {
+    const live = new Set(sessions.map(({ id }) => id));
+    for (const id of drafts.current.keys()) {
+      if (!live.has(id)) drafts.current.delete(id);
+    }
+  }, [sessions]);
 
   return <AssistantRuntimeProvider runtime={runtime}>{children}</AssistantRuntimeProvider>;
 }

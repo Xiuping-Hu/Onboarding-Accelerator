@@ -1,6 +1,8 @@
 import type { SourceProvenance } from '@onboarding/shared';
 import { findSeedKnowledgeSource, retrieveKnowledge } from '../../knowledgeBase';
+import type { RetrievalCacheStatus, VectorRetrieval } from '../../pgvectorRetrievalCache';
 import type { RagInputAdapter } from '../../ragAdapters/types';
+import { buildRetrievalQueries } from '../../retrievalQuery';
 import { mergeAndRerankSources } from '../../sourceMerger';
 import type { WebSearchProvider } from '../../webSearchProvider';
 
@@ -17,6 +19,16 @@ export type RetrievalAgentTool =
 
 export type RetrievalAgentStepStatus = 'completed' | 'skipped' | 'failed';
 
+export interface RetrievalMetric {
+  tool: RetrievalAgentTool;
+  status: RetrievalAgentStepStatus;
+  cacheStatus: RetrievalCacheStatus;
+  cacheHit: boolean;
+  sourceCount: number;
+  similarityScores: number[];
+  durationMs: number;
+}
+
 export interface RetrievalAgentStep {
   id: string;
   tool: RetrievalAgentTool;
@@ -25,6 +37,9 @@ export interface RetrievalAgentStep {
   status: RetrievalAgentStepStatus;
   sourceCount: number;
   durationMs: number;
+  cacheStatus?: RetrievalCacheStatus;
+  cacheHit?: boolean;
+  similarityScores?: number[];
   reason?: string;
   error?: string;
 }
@@ -50,85 +65,123 @@ export interface RagRetriever {
 
 export interface KnowledgeRetriever {
   retrieve(query: string, allowedAccessScopes?: string[]): Promise<SourceProvenance[]>;
+  retrieveWithStats?(query: string, allowedAccessScopes?: string[]): Promise<VectorRetrieval>;
   resolveSource?(
     sourceId: string,
     allowedAccessScopes?: string[],
+    sectionKey?: string,
   ): Promise<SourceProvenance | null>;
 }
 
 export class RagService implements RagRetriever {
-  private readonly sourceRegistry = new Map<string, SourceProvenance>();
+  // An indexed identity only reserves its route. The registry keeps no vector content.
+  private readonly sourceRegistry = new Map<string, SourceProvenance | null>();
 
   constructor(
     private readonly webSearchProvider: WebSearchProvider,
     private readonly inputAdapters: RagInputAdapter[] = [],
     private readonly vectorKnowledgeBase?: KnowledgeRetriever,
     private readonly seedKnowledgeEnabled = true,
+    private readonly recordMetric?: (metric: RetrievalMetric) => void | Promise<void>,
   ) {}
 
   async retrieve(query: string, options: RetrievalOptions): Promise<RetrievalContext> {
     const agent = createAgentTrace(query);
     const knowledgeBaseSources: SourceProvenance[] = [];
     const webSources: SourceProvenance[] = [];
+    const scopes = options.allowedAccessScopes;
+    if (scopes?.length === 0) {
+      return { query, sources: [], knowledgeBaseSources, webSources, agent };
+    }
 
+    // Adapters can share the same directory or URL cache. Keep them in one
+    // queue, even if an adapter also supplies vector retrieval or web search.
+    const adapters = new Set<object>(this.inputAdapters);
     for (const subquery of agent.subqueries) {
-      addSources(
-        await this.executeStep(agent, {
-          tool: 'seed_knowledge',
-          label: 'Built-in onboarding knowledge',
-          query: subquery,
-          skipReason: this.seedKnowledgeEnabled ? undefined : 'Seed knowledge is disabled.',
-          run: () => retrieveKnowledge(subquery),
-        }),
-        knowledgeBaseSources,
-        webSources,
-      );
+      const tasks: Promise<ExecutedStep>[] = [];
+      const tails = new Map<object, Promise<ExecutedStep>>();
+      const schedule = (step: PlannedRetrievalStep, provider?: object) => {
+        const id = `step-${agent.steps.length + tasks.length + 1}`;
+        const queue = provider && adapters.has(provider) ? adapters : provider;
+        const previous = queue && tails.get(queue);
+        const run = () => this.executeStep(step, id);
+        const task = previous ? previous.then(run) : run();
+        if (queue) tails.set(queue, task);
+        tasks.push(task);
+      };
 
-      addSources(
-        await this.executeStep(agent, {
+      // At most one active seed, vector, adapter and web lookup. Finish this
+      // subquery before starting another on any of the same providers.
+      schedule({
+        tool: 'seed_knowledge',
+        label: 'Built-in onboarding knowledge',
+        query: subquery,
+        skipReason: this.seedKnowledgeEnabled ? undefined : 'Seed knowledge is disabled.',
+        run: () => retrieveKnowledge(subquery),
+      });
+
+      schedule(
+        {
           tool: 'vector_knowledge',
           label: 'Pgvector knowledge chunks',
           query: subquery,
           skipReason: this.vectorKnowledgeBase ? undefined : 'Vector retrieval is not configured.',
           run: () =>
-            this.vectorKnowledgeBase?.retrieve(subquery, options.allowedAccessScopes) ??
+            this.vectorKnowledgeBase?.retrieveWithStats?.(subquery, scopes) ??
+            this.vectorKnowledgeBase?.retrieve(subquery, scopes) ??
             Promise.resolve([]),
-        }),
-        knowledgeBaseSources,
-        webSources,
+        },
+        this.vectorKnowledgeBase,
       );
 
       for (const adapter of this.inputAdapters) {
-        addSources(
-          await this.executeStep(agent, {
+        schedule(
+          {
             tool: 'input_adapter',
             label: `${adapter.sourceKind}:${adapter.id}`,
             query: subquery,
-            run: () => adapter.retrieve(subquery),
-          }),
-          knowledgeBaseSources,
-          webSources,
+            run: async () =>
+              (await adapter.retrieve(subquery)).filter((source) =>
+                sourceMatchesAccess(source, scopes),
+              ),
+          },
+          adapter,
         );
       }
 
-      addSources(
-        await this.executeStep(agent, {
+      schedule(
+        {
           tool: 'web_search',
           label: 'Policy-gated web search',
           query: subquery,
           skipReason: options.webSearchEnabled
             ? undefined
             : 'Web search is disabled for this request.',
-          run: () => this.webSearchProvider.search(subquery),
-        }),
-        knowledgeBaseSources,
-        webSources,
+          run: async () =>
+            (await this.webSearchProvider.search(subquery)).filter((source) =>
+              sourceMatchesAccess(source, scopes),
+            ),
+        },
+        this.webSearchProvider,
       );
+
+      // All independent lookups have started. Consume them in plan order so a
+      // slow provider cannot reorder tied results, traces or earlier log writes.
+      for await (const { trace, sources, metric } of tasks) {
+        agent.steps.push(trace);
+        addSources(sources, knowledgeBaseSources, webSources);
+        if (!metric) continue;
+        try {
+          await this.recordMetric?.(metric);
+        } catch {
+          // A failed log write cannot invalidate an authorized result.
+        }
+      }
     }
 
     const dedupedKnowledgeBaseSources = dedupeByBestScore(knowledgeBaseSources);
     const dedupedWebSources = dedupeByBestScore(webSources);
-    const sources = mergeAndRerankSources(knowledgeBaseSources, webSources);
+    const sources = mergeAndRerankSources(knowledgeBaseSources, webSources, undefined, query);
     this.rememberSources(sources);
 
     return {
@@ -143,33 +196,49 @@ export class RagService implements RagRetriever {
   async resolveSource(
     sourceId: string,
     options: RetrievalOptions,
+    sectionKey?: string,
   ): Promise<SourceProvenance | null> {
+    if (options.allowedAccessScopes?.length === 0) return null;
+    const cached = this.sourceRegistry.get(sourceId);
+    if (cached === null || /(^|:)rag:/.test(sourceId)) {
+      return (
+        this.vectorKnowledgeBase?.resolveSource?.(
+          sourceId,
+          options.allowedAccessScopes,
+          sectionKey,
+        ) ?? null
+      );
+    }
     const seed = findSeedKnowledgeSource(sourceId);
     if (seed && this.seedKnowledgeEnabled) {
       return seed;
     }
 
-    const cached = this.sourceRegistry.get(sourceId);
+    // Physical IDs and root aliases of DB sources must never fall back to an
+    // earlier passage when a source is disabled, superseded or no longer visible.
+    const adapterId = this.inputAdapters.some((adapter) => sourceId.startsWith(`${adapter.id}:`));
+    if (this.vectorKnowledgeBase?.resolveSource && !adapterId) {
+      return this.vectorKnowledgeBase.resolveSource(
+        sourceId,
+        options.allowedAccessScopes,
+        sectionKey,
+      );
+    }
+
     if (cached && sourceMatchesAccess(cached, options.allowedAccessScopes)) {
       return cached;
     }
 
-    const vectorSource = await this.vectorKnowledgeBase?.resolveSource?.(
-      sourceId,
-      options.allowedAccessScopes,
-    );
-    if (vectorSource) {
-      this.rememberSources([vectorSource]);
-      return vectorSource;
-    }
-
     for (const adapter of this.inputAdapters) {
       const sources = await adapter.retrieve('');
-      this.rememberSources(sources);
       const resolved = sources.find(
         (source) => source.id === sourceId || source.metadata?.rootSourceId === sourceId,
       );
-      if (resolved && sourceMatchesAccess(resolved, options.allowedAccessScopes)) {
+      if (
+        resolved &&
+        !isIndexed(resolved) &&
+        sourceMatchesAccess(resolved, options.allowedAccessScopes)
+      ) {
         return resolved;
       }
     }
@@ -179,68 +248,77 @@ export class RagService implements RagRetriever {
 
   private rememberSources(sources: SourceProvenance[]): void {
     for (const source of sources) {
-      this.sourceRegistry.set(source.id, source);
-      const rootSourceId = source.metadata?.rootSourceId;
-      if (typeof rootSourceId === 'string' && rootSourceId) {
-        this.sourceRegistry.set(rootSourceId, source);
+      if (source.metadata?.retrievalTool === 'seed_knowledge') continue;
+      const value = isIndexed(source) ? null : source;
+      for (const id of [source.id, source.metadata?.rootSourceId]) {
+        if (typeof id !== 'string' || !id || this.sourceRegistry.get(id) === null) continue;
+        this.sourceRegistry.set(id, value);
       }
     }
+    while (this.sourceRegistry.size > 512) {
+      this.sourceRegistry.delete(this.sourceRegistry.keys().next().value!);
+    }
   }
 
-  private async executeStep(
-    agent: RetrievalAgentTrace,
-    step: PlannedRetrievalStep,
-  ): Promise<SourceProvenance[]> {
-    const id = `step-${agent.steps.length + 1}`;
-
+  private async executeStep(step: PlannedRetrievalStep, id: string): Promise<ExecutedStep> {
     if (step.skipReason) {
-      agent.steps.push({
-        id,
-        tool: step.tool,
-        label: step.label,
-        query: step.query,
-        status: 'skipped',
-        sourceCount: 0,
-        durationMs: 0,
-        reason: step.skipReason,
-      });
-
-      return [];
+      return {
+        sources: [],
+        trace: {
+          id,
+          tool: step.tool,
+          label: step.label,
+          query: step.query,
+          status: 'skipped',
+          sourceCount: 0,
+          durationMs: 0,
+          reason: step.skipReason,
+        },
+      };
     }
 
-    const startedAt = Date.now();
-
+    const startedAt = performance.now();
+    let cacheStatus: RetrievalCacheStatus = 'bypass';
+    let sources: SourceProvenance[] = [];
+    let status: RetrievalAgentStepStatus = 'completed';
     try {
-      const sources = await step.run();
-      const annotatedSources = sources.map((source) => annotateSource(source, step, id));
-
-      agent.steps.push({
-        id,
-        tool: step.tool,
-        label: step.label,
-        query: step.query,
-        status: 'completed',
-        sourceCount: annotatedSources.length,
-        durationMs: Date.now() - startedAt,
-      });
-
-      return annotatedSources;
-    } catch (error) {
-      console.error(`RAG agent step failed: ${step.label}`, error);
-      agent.steps.push({
-        id,
-        tool: step.tool,
-        label: step.label,
-        query: step.query,
-        status: 'failed',
-        sourceCount: 0,
-        durationMs: Date.now() - startedAt,
-        error: error instanceof Error ? error.message : 'Unknown retrieval error',
-      });
-
-      return [];
+      const result = await step.run();
+      if (!Array.isArray(result)) cacheStatus = result.cacheStatus;
+      sources = (Array.isArray(result) ? result : result.sources).map((source) =>
+        annotateSource(source, step, id),
+      );
+    } catch {
+      status = 'failed';
     }
+    const metric: RetrievalMetric = {
+      tool: step.tool,
+      status,
+      cacheStatus,
+      cacheHit: cacheStatus === 'hit',
+      sourceCount: sources.length,
+      similarityScores: sources
+        .map((source) => source.score ?? source.confidence)
+        .filter((score): score is number => typeof score === 'number' && Number.isFinite(score)),
+      durationMs: Math.round(performance.now() - startedAt),
+    };
+    return {
+      metric,
+      sources,
+      trace: {
+        ...metric,
+        id,
+        label: step.label,
+        query: step.query,
+        ...(status === 'failed' ? { error: 'Retrieval step failed.' } : {}),
+      },
+    };
   }
+}
+
+interface ExecutedStep {
+  trace: RetrievalAgentStep;
+  sources: SourceProvenance[];
+  metric?: RetrievalMetric;
 }
 
 interface PlannedRetrievalStep {
@@ -248,73 +326,17 @@ interface PlannedRetrievalStep {
   label: string;
   query: string;
   skipReason?: string;
-  run: () => Promise<SourceProvenance[]>;
+  run: () => Promise<SourceProvenance[] | VectorRetrieval>;
 }
 
 function createAgentTrace(query: string): RetrievalAgentTrace {
   return {
     strategy: 'agentic-rag-v1',
     originalQuery: query,
-    subqueries: createSubqueries(query),
+    subqueries: buildRetrievalQueries(query),
     steps: [],
   };
 }
-
-function createSubqueries(query: string): string[] {
-  const trimmedQuery = query.trim();
-  const keywordQuery = significantTerms(trimmedQuery).join(' ');
-
-  if (!keywordQuery || keywordQuery === trimmedQuery.toLowerCase()) {
-    return [trimmedQuery];
-  }
-
-  return [trimmedQuery, keywordQuery];
-}
-
-function significantTerms(query: string): string[] {
-  const seen = new Set<string>();
-
-  return query
-    .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter((term) => term.length > 2 && !agentStopWords.has(term))
-    .filter((term) => {
-      if (seen.has(term)) {
-        return false;
-      }
-
-      seen.add(term);
-      return true;
-    })
-    .slice(0, 8);
-}
-
-const agentStopWords = new Set([
-  'about',
-  'after',
-  'and',
-  'are',
-  'can',
-  'for',
-  'from',
-  'has',
-  'how',
-  'into',
-  'new',
-  'our',
-  'should',
-  'that',
-  'the',
-  'their',
-  'this',
-  'what',
-  'when',
-  'where',
-  'which',
-  'who',
-  'why',
-  'with',
-]);
 
 function annotateSource(
   source: SourceProvenance,
@@ -328,7 +350,6 @@ function annotateSource(
       retrievalStrategy: 'agentic-rag-v1',
       retrievalTool: step.tool,
       retrievalStepId: stepId,
-      retrievalQuery: step.query,
     },
   };
 }
@@ -364,13 +385,24 @@ function sourceScore(source: SourceProvenance): number {
   return source.score ?? source.confidence ?? 0;
 }
 
+function isIndexed(source: SourceProvenance): boolean {
+  return (
+    source.metadata?.retrievalTool === 'vector_knowledge' ||
+    typeof source.metadata?.sourceVersionId === 'string' ||
+    typeof source.metadata?.logicalChunkId === 'string' ||
+    /(^|:)rag:/.test(source.id)
+  );
+}
+
 function sourceMatchesAccess(
   source: SourceProvenance,
   allowedAccessScopes: string[] | undefined,
 ): boolean {
   const accessScope = source.metadata?.accessScope;
   const scopes = allowedAccessScopes ?? ['all_users'];
-  if (typeof accessScope === 'string') return scopes.includes(accessScope);
+  if (accessScope !== undefined)
+    return typeof accessScope === 'string' && scopes.includes(accessScope);
+  if (allowedAccessScopes === undefined) return true;
   if (source.sourceType === 'web' || source.kind === 'web') return true;
 
   const sourceKind = source.metadata?.sourceKind;

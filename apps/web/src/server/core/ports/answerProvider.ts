@@ -44,6 +44,8 @@ export interface StructuredOutputResult {
 }
 
 export interface AnswerProvider {
+  /** Providers that only show retrieved text can skip the cross-session memory query. */
+  readonly usesConversationHistory?: boolean;
   answer(input: AnswerRequest): Promise<AnswerResult>;
   generateStructured?(input: StructuredOutputRequest): Promise<StructuredOutputResult | undefined>;
 }

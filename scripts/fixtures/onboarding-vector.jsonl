@@ -1,0 +1,14 @@
+{"id":"vpn-short","input":{"question":"How do I connect to the VPN?"},"expectedOutput":"Open the desktop client and select the company gateway.","metadata":{"expectedIds":"network-setup"}}
+{"id":"vpn-full","input":{"question":"Where is the virtual private network?"},"expectedOutput":"Use the desktop client and the company gateway.","metadata":{"expectedIds":"network-setup"}}
+{"id":"sso","input":{"question":"How do I use SSO?"},"expectedOutput":"Sign in to the identity dashboard using the company email address.","metadata":{"expectedIds":"sign-in"}}
+{"id":"mfa","input":{"question":"How do I activate MFA?"},"expectedOutput":"Pair the authenticator app using the QR code.","metadata":{"expectedIds":"verification"}}
+{"id":"benefits","input":{"question":"Where do I send HR benefits forms?"},"expectedOutput":"Send the completed forms to the people office.","metadata":{"expectedIds":"benefits-enrolment"}}
+{"id":"leave","input":{"question":"How can I request PTO?"},"expectedOutput":"Submit holiday dates through the leave calendar for approval.","metadata":{"expectedIds":"leave-request"}}
+{"id":"laptop-and-mileage","input":{"question":"Where do I collect my company laptop on day one and how do I submit a mileage claim?"},"expectedOutput":"Collect the laptop at the equipment desk. Attach a travel receipt to the mileage claim.","metadata":{"expectedIds":"laptop-collection,mileage-claims"}}
+{"id":"orientation-and-benefits","input":{"question":"Where is orientation? Where do I send benefits forms?"},"expectedOutput":"Orientation starts in the training room. Send the forms to the people office.","metadata":{"expectedIds":"orientation,benefits-enrolment"}}
+{"id":"salary-manager","input":{"question":"Who approves salary adjustments?"},"expectedOutput":"Supervisors approve them through the payroll portal.","metadata":{"expectedIds":"payroll-review","audience":"managers"}}
+{"id":"salary-new-hire","input":{"question":"Who approves salary adjustments?"},"expectedOutput":"No authorized passage covers this question.","metadata":{"expectedIds":""}}
+{"id":"passport","input":{"question":"How do I renew a passport?"},"expectedOutput":"No supporting passage is available.","metadata":{"expectedIds":""}}
+{"id":"badge-before","input":{"question":"Where is badge collection?"},"expectedOutput":"Collect the badge at reception.","metadata":{"expectedIds":"badge-reception"}}
+{"id":"badge-after","input":{"question":"Where is badge collection?"},"expectedOutput":"Collect the badge at the lobby kiosk.","metadata":{"expectedIds":"badge-kiosk","edition":"updated"}}
+{"id":"vpn-after","input":{"question":"How do I connect to the VPN?"},"expectedOutput":"Open the desktop client and select the company gateway.","metadata":{"expectedIds":"network-setup","edition":"updated"}}

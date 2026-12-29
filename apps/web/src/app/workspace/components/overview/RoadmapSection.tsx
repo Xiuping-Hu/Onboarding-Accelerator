@@ -1,7 +1,7 @@
 import React, { type MouseEvent } from 'react';
 import type { WorkspaceRoadmapState } from '@/features/workspace/workspaceDashboardModel';
 import { cn } from '@/lib/utils';
-import { DashboardEmptyState, DashboardSkeleton, dashboardCardClass } from './DashboardState';
+import { DashboardEmptyState, RoadmapSkeleton, dashboardCardClass } from './DashboardState';
 import { RoadmapStageCard } from './RoadmapStageCard';
 
 export function RoadmapSection({
@@ -12,11 +12,11 @@ export function RoadmapSection({
   roadmap: WorkspaceRoadmapState;
 }) {
   if (isLoading && roadmap.status === 'unavailable') {
-    return <DashboardSkeleton ariaLabel="Loading onboarding roadmap" />;
+    return <RoadmapSkeleton />;
   }
 
   return (
-    <section aria-labelledby="onboarding-roadmap">
+    <section aria-labelledby="onboarding-roadmap" className="min-w-0 [overflow-wrap:anywhere]">
       <h2
         className="m-0 text-base font-bold text-workspace-heading outline-none focus-visible:rounded focus-visible:ring-2 focus-visible:ring-ring"
         data-roadmap-version-id={roadmap.status === 'ready' ? roadmap.versionId : undefined}
@@ -58,5 +58,5 @@ export function focusRoadmap(event: MouseEvent<HTMLAnchorElement>) {
   const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   heading?.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'start' });
   heading?.focus({ preventScroll: true });
-  window.history.replaceState(null, '', '#onboarding-roadmap');
+  window.history.replaceState(window.history.state, '', '#onboarding-roadmap');
 }

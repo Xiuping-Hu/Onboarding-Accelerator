@@ -2,6 +2,11 @@ import { lookup } from 'node:dns/promises';
 import { stat } from 'node:fs/promises';
 import { extname, resolve } from 'node:path';
 import { stripHtml } from '../ragAdapters/textRetrieval';
+import {
+  createIngestionBudget,
+  HobbyIngestionLimit,
+  type IngestionBudget,
+} from './ingestionBudget';
 import { defaultConnectorKind } from './sourceRegistry';
 import type {
   AcquiredArtifact,
@@ -18,6 +23,7 @@ export interface SharePointCredentials {
 }
 
 export interface ConnectorRuntimeOptions {
+  budget?: IngestionBudget;
   fetch?: typeof fetch;
   resolveHostname?: (hostname: string) => Promise<string[]>;
   maximumFileBytes?: number;
@@ -44,8 +50,8 @@ export function createDefaultConnectors(
 ): SourceConnector[] {
   return [
     new HttpWebsiteConnector(options),
-    new SharePointConnector(credentials, options.fetch, options.maximumFileBytes),
-    new LocalArtifactConnector(options.maximumFileBytes),
+    new SharePointConnector(credentials, options.fetch, options.maximumFileBytes, options.budget),
+    new LocalArtifactConnector(options.maximumFileBytes, options.budget),
   ];
 }
 
@@ -55,7 +61,8 @@ export class HttpWebsiteConnector implements SourceConnector {
   private readonly resolveHostname: (hostname: string) => Promise<string[]>;
 
   constructor(private readonly options: ConnectorRuntimeOptions = {}) {
-    this.fetchImpl = options.fetch ?? fetch;
+    const budget = options.budget ?? createIngestionBudget();
+    this.fetchImpl = budget?.boundedFetch(options.fetch ?? fetch) ?? options.fetch ?? fetch;
     this.resolveHostname = options.resolveHostname ?? resolvePublicAddresses;
   }
 
@@ -178,7 +185,10 @@ export class HttpWebsiteConnector implements SourceConnector {
 export class LocalArtifactConnector implements SourceConnector {
   readonly kind = 'local_artifact' as const;
 
-  constructor(private readonly maximumFileBytes = 20 * 1024 * 1024) {}
+  constructor(
+    private readonly maximumFileBytes = 20 * 1024 * 1024,
+    private readonly budget = createIngestionBudget(),
+  ) {}
 
   canHandle(source: IngestionSource): boolean {
     const kind = source.connectorKind ?? defaultConnectorKind(source.kind);
@@ -188,6 +198,7 @@ export class LocalArtifactConnector implements SourceConnector {
   async acquire(source: IngestionSource): Promise<AcquisitionResult> {
     const path = resolve(source.path ?? source.uri);
     const file = await stat(path);
+    this.budget?.checkDownload(file.size);
     if (!file.isFile()) throw new Error(`Artifact ${path} is not a file.`);
     if (file.size > this.maximumFileBytes) {
       throw new Error(`Artifact ${path} exceeded the ${this.maximumFileBytes}-byte limit.`);
@@ -225,8 +236,9 @@ export class SharePointConnector implements SourceConnector {
     private readonly credentials: SharePointCredentials,
     fetchImpl?: typeof fetch,
     private readonly maximumFileBytes = 1024 * 1024,
+    private readonly budget = createIngestionBudget(),
   ) {
-    this.fetchImpl = fetchImpl ?? fetch;
+    this.fetchImpl = budget?.boundedFetch(fetchImpl ?? fetch) ?? fetchImpl ?? fetch;
   }
 
   canHandle(source: IngestionSource): boolean {
@@ -262,6 +274,7 @@ export class SharePointConnector implements SourceConnector {
     const selectedPages = source.sharepoint?.crawlAllPages
       ? listed.pages
       : [this.selectPage(source, listed.pages)];
+    this.budget?.checkFiles(selectedPages.length);
     const artifacts: AcquiredArtifact[] = [];
     for (const page of selectedPages) {
       artifacts.push(await this.acquirePage(source, sourceUrl, siteId, page, token));
@@ -302,6 +315,19 @@ export class SharePointConnector implements SourceConnector {
     const artifacts: AcquiredArtifact[] = [];
     const warnings = [...listing.warnings];
     const maximumBytes = source.sharepoint?.maxFileBytes ?? this.maximumFileBytes;
+    if (this.budget) {
+      let declared = 0;
+      for (const { item } of listing.files) {
+        const type = mediaTypeForDriveItem(item);
+        if (!type || !SUPPORTED_REMOTE_MEDIA_TYPES.has(type)) continue;
+        if (source.allowedContentTypes?.length && !source.allowedContentTypes.includes(type))
+          continue;
+        if ((item.size ?? 0) > maximumBytes)
+          throw new HobbyIngestionLimit(`${maximumBytes} bytes per file`);
+        declared += item.size ?? 0;
+      }
+      this.budget.checkDownload(declared);
+    }
     for (const listed of listing.files) {
       const mediaType = mediaTypeForDriveItem(listed.item);
       if (!mediaType || !SUPPORTED_REMOTE_MEDIA_TYPES.has(mediaType)) {
@@ -478,6 +504,7 @@ export class SharePointConnector implements SourceConnector {
               item: item as GraphDriveItem & { id: string; name: string },
               relativePath,
             });
+            this.budget?.checkFiles(files.length);
             if (files.length > maxFiles) {
               return {
                 files: [],

@@ -45,12 +45,10 @@ void test('turns unsupported outcomes into application-owned copy without citati
     sources,
   );
 
-  assert.deepEqual(answer, {
-    kind: 'unsupported',
-    content: "Sorry, we don't have that information.",
-    citationSegments: [],
-    usage: undefined,
-  });
+  assert.equal(answer.kind, 'unsupported');
+  assert.match(answer.content, /ask your manager/i);
+  assert.deepEqual(answer.citationSegments, []);
+  assert.equal(answer.usage, undefined);
 });
 
 void test('rejects known meta openings and question restatement without trimming meaning', () => {

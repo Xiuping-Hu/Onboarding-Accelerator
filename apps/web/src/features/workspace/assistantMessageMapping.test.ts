@@ -51,3 +51,29 @@ void test('extracts text from assistant-ui append messages', () => {
     'First second',
   );
 });
+
+void test('a withdrawn or inconsistent citation cannot leave a rendered answer or source metadata', () => {
+  for (const change of [
+    { sourceLinkStatus: 'unavailable' as const },
+    { citationSegments: [{ markdown: message.content, sourceIds: ['another-source'] }] },
+    { citationSegments: [{ markdown: 'Private draft', sourceIds: ['source-1'] }] },
+  ]) {
+    const mapped = toAssistantMessage({ ...message, ...change });
+    assert.equal(mapped.id, message.id);
+    assert.deepEqual(mapped.content, [
+      { type: 'text', text: 'This earlier answer is unavailable.' },
+    ]);
+    assert.doesNotMatch(
+      JSON.stringify(mapped),
+      /Handbook|next step|step-1|source-1|test-model|Private draft/,
+    );
+  }
+});
+
+void test('older replies without paragraph bindings retain their aggregate evidence', () => {
+  const legacy = { ...message };
+  delete legacy.citationSegments;
+  const mapped = toAssistantMessage(legacy);
+  assert.deepEqual(mapped.content, [{ type: 'text', text: message.content }]);
+  assert.deepEqual(mapped.metadata?.custom?.sources, message.sources);
+});

@@ -1,8 +1,9 @@
 import type { AskResponse } from '@onboarding/shared';
 import { z } from 'zod';
+import { assistantMessage } from '../assistant/assistantInput';
 
 export const AskBodySchema = z.object({
-  question: z.string().min(1),
+  question: assistantMessage(),
   userId: z.string().optional(),
   conversationId: z.string().optional(),
   webSearchEnabled: z.boolean().optional(),

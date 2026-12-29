@@ -3,12 +3,14 @@ import { copyFile, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promis
 import { dirname, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type {
+  ChatMessage,
   CreateSessionRequest,
   GuideGraphState,
   OnboardingSession,
   SessionSummary,
   UpdateSessionRequest,
 } from '@onboarding/shared';
+import { encodeSessionId } from '../../../../packages/shared/src/sessionPath';
 
 export class SessionNotFoundError extends Error {
   constructor(sessionId: string) {
@@ -17,8 +19,23 @@ export class SessionNotFoundError extends Error {
   }
 }
 
+export interface SessionMemoryQuery {
+  ownerId: string;
+  sessionId?: string;
+  now: number;
+  includeRecent: boolean;
+}
+
+export interface SessionMemoryWindow {
+  recent: ChatMessage[];
+  /** Null means the scan is incomplete. Never return a partial set of preferences. */
+  preferenceCandidates: ChatMessage[] | null;
+}
+
 export interface SessionRepository {
   list(ownerId: string): Promise<SessionSummary[]>;
+  /** Undefined means the requested session is missing, foreign or unreadable. */
+  readMemoryWindow?(query: SessionMemoryQuery): Promise<SessionMemoryWindow | undefined>;
   create(request: CreateSessionRequest, ownerId: string): Promise<OnboardingSession>;
   get(sessionId: string, ownerId: string): Promise<OnboardingSession>;
   update(
@@ -38,9 +55,9 @@ export class InMemorySessionRepository implements SessionRepository {
   }
 
   async list(ownerId: string): Promise<SessionSummary[]> {
-    return [...this.sessions.values()]
-      .filter((session) => session.ownerId === ownerId)
-      .map((session) => ({
+    return [...this.sessions]
+      .filter(([id, session]) => matchesSession(session, id, ownerId))
+      .map(([, session]) => ({
         id: session.id,
         title: session.title,
         createdAt: session.createdAt,
@@ -76,7 +93,7 @@ export class InMemorySessionRepository implements SessionRepository {
 
   async get(sessionId: string, ownerId: string): Promise<OnboardingSession> {
     const session = this.sessions.get(sessionId);
-    if (!session || session.ownerId !== ownerId) {
+    if (!matchesSession(session, sessionId, ownerId)) {
       throw new SessionNotFoundError(sessionId);
     }
 
@@ -114,7 +131,7 @@ export class InMemorySessionRepository implements SessionRepository {
 
   async save(session: OnboardingSession, ownerId: string): Promise<OnboardingSession> {
     const existing = this.sessions.get(session.id);
-    if (!existing || existing.ownerId !== ownerId) {
+    if (!matchesSession(existing, session.id, ownerId)) {
       throw new SessionNotFoundError(session.id);
     }
 
@@ -136,7 +153,7 @@ export class InMemorySessionRepository implements SessionRepository {
 
   private async getStored(sessionId: string, ownerId: string): Promise<StoredSession> {
     const session = this.sessions.get(sessionId);
-    if (!session || session.ownerId !== ownerId) {
+    if (!matchesSession(session, sessionId, ownerId)) {
       throw new SessionNotFoundError(sessionId);
     }
 
@@ -259,6 +276,19 @@ function cloneSession(session: OnboardingSession): OnboardingSession {
 }
 
 type StoredSession = OnboardingSession & { ownerId: string };
+
+function matchesSession(
+  session: StoredSession | undefined,
+  id: string,
+  ownerId: string,
+): session is StoredSession {
+  return (
+    session !== undefined &&
+    session.ownerId === ownerId &&
+    session.id === id &&
+    encodeSessionId(id) !== null
+  );
+}
 
 function cloneStoredSession(session: StoredSession): StoredSession {
   return structuredClone(session) as StoredSession;

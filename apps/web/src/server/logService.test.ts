@@ -151,6 +151,121 @@ void test('AI failure logging only persists the redacted contract', async () => 
   }
 });
 
+void test('private retrieval telemetry has the same allowlist in file and console logs', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'onboarding-retrieval-logs-'));
+  const storePath = join(directory, 'events.jsonl');
+  const originalInfo = console.info;
+  const output: string[] = [];
+  console.info = (line: string) => output.push(line);
+  const metric = {
+    tool: 'vector_knowledge' as const,
+    status: 'completed' as const,
+    cacheStatus: 'hit' as const,
+    cacheHit: true,
+    sourceCount: 2,
+    similarityScores: [0.87, 0.68],
+    durationMs: 13,
+  };
+  const extra = { ...metric, query: 'sensitive', raw: 'sensitive', userId: 'sensitive' };
+  try {
+    const logs = new FileLogService(storePath);
+    await logs.recordRetrieval(extra);
+    await new ConsoleLogService().recordRetrieval(extra);
+    await new NoopLogService().recordRetrieval(extra);
+    assert.equal(output.length, 1);
+    for (const line of [output[0]!, await readFile(storePath, 'utf8')]) {
+      const { id, timestamp, ...event } = JSON.parse(line);
+      assert.ok(id && timestamp);
+      assert.deepEqual(event, { type: 'retrieval', level: 'info', ...metric });
+    }
+    assert.deepEqual((await logs.listRecent()).events, []);
+  } finally {
+    console.info = originalInfo;
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+void test('private answer cache metrics are projected and never reach public logs', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'onboarding-cache-logs-'));
+  const path = join(directory, 'events.jsonl');
+  try {
+    const logs = new FileLogService(path);
+    const metric = {
+      operation: 'ask' as const,
+      cacheStatus: 'hit' as const,
+      durationMs: 123,
+      userId: 'private',
+      prompt: 'private',
+    };
+    await logs.recordAnswerCache(metric);
+    const { id, timestamp, ...event } = JSON.parse(await readFile(path, 'utf8'));
+    assert.ok(id && timestamp);
+    assert.deepEqual(event, {
+      type: 'answer_cache',
+      level: 'info',
+      operation: 'ask',
+      cacheStatus: 'hit',
+    });
+    assert.deepEqual((await logs.listRecent()).events, []);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+void test('file and console project only measured answer fields even with nested private values', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'onboarding-cache-logs-'));
+  const path = join(directory, 'events.jsonl');
+  const originalInfo = console.info;
+  const output: string[] = [];
+  console.info = (line: string) => output.push(line);
+  try {
+    const logs = new FileLogService(path);
+    const extras = {
+      userId: 'private',
+      requestId: 'private',
+      sessionId: 'private',
+      query: 'private',
+      key: 'private',
+      sourceId: 'private',
+      fingerprint: 'private',
+    };
+    const metric = {
+      operation: 'chat',
+      cacheStatus: 'coalesced',
+      status: 'failed',
+      durationMs: 27,
+      retrieval: { durationMs: 9, vectorCacheStatus: 'mixed', ...extras },
+      ...extras,
+    } as const;
+    for (const sink of [logs, new ConsoleLogService()]) {
+      await sink.recordAnswerCache(metric);
+      await sink.recordAnswerCache({ ...metric, operation: 'private' as 'ask' });
+      await sink.recordAnswerCache({
+        ...metric,
+        retrieval: { ...metric.retrieval, vectorCacheStatus: 'private' as 'hit' },
+      });
+    }
+    assert.equal(output.length, 1);
+    for (const line of [output[0]!, await readFile(path, 'utf8')]) {
+      const { id, timestamp, ...event } = JSON.parse(line);
+      assert.ok(id && timestamp);
+      assert.deepEqual(event, {
+        level: 'info',
+        type: 'answer_cache',
+        operation: 'chat',
+        cacheStatus: 'coalesced',
+        status: 'failed',
+        durationMs: 27,
+        retrieval: { durationMs: 9, vectorCacheStatus: 'mixed' },
+      });
+    }
+    assert.deepEqual((await logs.listRecent()).events, []);
+  } finally {
+    console.info = originalInfo;
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 void test('file log service continues reading legacy events', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'onboarding-legacy-logs-'));
   const storePath = join(directory, 'events.jsonl');

@@ -17,7 +17,13 @@ if (isVercelProduction) {
   console.log(adoption.message);
   await runNpm(['run', 'db:migrate:deploy']);
   await runNpm(['run', 'prisma:generate']);
-  await runNpm(['run', 'rag:schedules:sync', '--', '--config', 'config/rag-sources.json']);
+  // The sync command owns profile defaults. Only forward an explicit registry override.
+  const args = process.argv.slice(2);
+  await runNpm([
+    'run',
+    'rag:schedules:sync',
+    ...(args.includes('--config') ? ['--', ...args] : []),
+  ]);
 } else {
   console.log(
     'Skipping production database migrations and RAG schedule sync outside a production Vercel build.',

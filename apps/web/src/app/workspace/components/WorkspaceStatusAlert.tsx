@@ -1,7 +1,7 @@
 import type { RoadmapUpdateNotice } from '@onboarding/shared';
-import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { RoadmapUpdateNoticeBanner } from './RoadmapUpdateNoticeBanner';
+import { WorkspaceNotice } from './WorkspaceNotice';
 
 export function WorkspaceStatusAlert({
   apiError,
@@ -29,23 +29,15 @@ export function WorkspaceStatusAlert({
   syncStatus: 'current' | 'pending' | 'failed' | null;
 }) {
   if (isSigningOut) {
-    return (
-      <Alert className="mb-5 flex items-center" role="status">
-        <AlertDescription>Signing you out…</AlertDescription>
-      </Alert>
-    );
+    return <WorkspaceNotice message="Signing you out…" />;
   }
 
-  if (logoutError || apiError) {
+  const error = logoutError || apiError;
+  if (error) {
     return (
-      <Alert
-        className="mb-5 flex items-center justify-between gap-4"
-        role="alert"
-        variant="destructive"
-      >
-        <AlertDescription>{logoutError ?? apiError}</AlertDescription>
+      <WorkspaceNotice kind="error" message={error}>
         <Button
-          className="shrink-0 border-red-300 bg-white text-red-900 hover:bg-red-100"
+          className="shrink-0 border-red-300 bg-workspace-card text-red-900 hover:bg-red-100"
           onClick={logoutError ? onLogout : onRetry}
           size="sm"
           type="button"
@@ -53,7 +45,7 @@ export function WorkspaceStatusAlert({
         >
           Try again
         </Button>
-      </Alert>
+      </WorkspaceNotice>
     );
   }
 
@@ -62,13 +54,13 @@ export function WorkspaceStatusAlert({
   return (
     <div>
       {syncStatus === 'pending' || syncStatus === 'failed' ? (
-        <Alert className="mb-5" role="status">
-          <AlertDescription>
-            {syncStatus === 'pending'
+        <WorkspaceNotice
+          message={
+            syncStatus === 'pending'
               ? 'A newer roadmap is syncing. You can continue using your current version.'
-              : 'A newer roadmap could not be synced yet. You can continue using your current version.'}
-          </AlertDescription>
-        </Alert>
+              : 'A newer roadmap could not be synced yet. You can continue using your current version.'
+          }
+        />
       ) : null}
       {roadmapNotice ? (
         <RoadmapUpdateNoticeBanner

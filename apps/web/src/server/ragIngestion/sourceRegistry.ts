@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import { isHobbyProfile } from '../deploymentProfile';
 import type {
   IngestionConnectorKind,
   IngestionPublicationPolicy,
@@ -36,7 +37,11 @@ export async function loadSourceRegistry(path: string): Promise<IngestionRegistr
   }
 
   const registry = { sources: parsed.sources.map(validateSource) };
-  if (process.env.STATIC_ROADMAP_ENABLED === 'true') {
+  // Hobby can serve an existing roadmap without registering a source for generation.
+  if (
+    process.env.STATIC_ROADMAP_ENABLED === 'true' &&
+    (!isHobbyProfile() || registry.sources.some((source) => source.roadmapAuthoritative))
+  ) {
     assertSingleStaticRoadmapAuthoritativeSource(
       registry,
       process.env.STATIC_ROADMAP_AUTHORITATIVE_SOURCE_ID?.trim() || 'tax-consulting-sharepoint',
@@ -61,6 +66,8 @@ export function assertSingleStaticRoadmapAuthoritativeSource(
     );
   }
   const source = authoritative[0]!;
+  // A paused generator must allow registry sync to disable or narrow its source.
+  if (isHobbyProfile()) return source;
   if (source.enabled === false) {
     throw new Error(`Static roadmap authoritative source ${source.id} must be enabled.`);
   }

@@ -1,6 +1,8 @@
 import { z } from 'zod';
 
 export const WORKFLOW_VERSION = 'onboarding-rag-action-v1' as const;
+export const MAX_CORRECTIONS = 3;
+export const MAX_RETRIES = 2;
 
 export const WorkflowStartInputSchema = z
   .object({
@@ -97,6 +99,7 @@ export const ChoiceSchema = z.object({
 
 export const FailurePacketSchema = z.object({
   runId: z.string(),
+  partition: z.enum(['plan', 'run']).optional(),
   planRevision: z.number().int().nonnegative(),
   phaseId: z.string(),
   phaseRevision: z.number().int().nonnegative(),
@@ -106,6 +109,7 @@ export const FailurePacketSchema = z.object({
     'verification',
     'context_gap',
     'authorization',
+    'permanent',
     'unexpected',
   ]),
   errorCode: z.string(),
@@ -147,7 +151,26 @@ export const ExecutionPlanSchema = z.object({
   planHash: z.string(),
 });
 
+export const CompletedPhaseSchema = z.object({
+  // Server-only grants in force when the answer was produced. Older ledgers omit them.
+  accessScopes: z.array(z.string().min(1)).min(1).optional(),
+  unsupported: z.literal(true).optional(),
+  phaseId: z.string(),
+  phaseRevision: z.number().int().nonnegative(),
+  idempotencyKey: z.string(),
+  outputHash: z.string(),
+  summary: z.string(),
+  evidenceRefs: z.array(z.string()),
+});
+
+// Optional for snapshots created before phase recovery was enabled.
+const recoveryFields = {
+  completedPhases: z.array(CompletedPhaseSchema).max(20).optional(),
+  retries: z.number().int().nonnegative().optional(),
+};
+
 export const PlanningDataSchema = z.object({
+  ...recoveryFields,
   input: WorkflowStartInputSchema,
   refined: RefinedRequestSchema,
   goal: GoalSchema.optional(),
@@ -155,10 +178,13 @@ export const PlanningDataSchema = z.object({
   choice: ChoiceSchema.optional(),
   plan: ExecutionPlanSchema.optional(),
   failure: FailurePacketSchema.optional(),
+  contextFailure: FailurePacketSchema.optional(),
   correctionCount: z.number().int().nonnegative().default(0),
 });
 
 export const PlanPartitionOutputSchema = z.object({
+  ...recoveryFields,
+  contextFailure: FailurePacketSchema.optional(),
   input: WorkflowStartInputSchema,
   refined: RefinedRequestSchema,
   plan: ExecutionPlanSchema,
@@ -179,20 +205,13 @@ export const PlanResumeSchema = z
   })
   .strict();
 
-export const CompletedPhaseSchema = z.object({
-  phaseId: z.string(),
-  phaseRevision: z.number().int().nonnegative(),
-  idempotencyKey: z.string(),
-  outputHash: z.string(),
-  summary: z.string(),
-  evidenceRefs: z.array(z.string()),
-});
-
 export const RunDataSchema = z.object({
   input: WorkflowStartInputSchema,
   refined: RefinedRequestSchema,
   plan: ExecutionPlanSchema,
   completedPhases: z.array(CompletedPhaseSchema),
+  retries: z.number().int().nonnegative().default(0),
+  attempt: z.number().int().min(0).max(MAX_RETRIES).default(0),
   failedPhase: FailurePacketSchema.optional(),
   outputSummaries: z.array(z.string()),
   correctionCount: z.number().int().nonnegative(),
@@ -200,6 +219,7 @@ export const RunDataSchema = z.object({
 });
 
 export const WorkflowOutputSchema = z.object({
+  ...recoveryFields,
   runId: z.string(),
   status: z.enum(['completed', 'needs_correction', 'failed']),
   summary: z.string(),
@@ -232,3 +252,17 @@ export type PlanPartitionOutput = z.infer<typeof PlanPartitionOutputSchema>;
 export type CompletedPhase = z.infer<typeof CompletedPhaseSchema>;
 export type RunData = z.infer<typeof RunDataSchema>;
 export type WorkflowOutput = z.infer<typeof WorkflowOutputSchema>;
+
+// Older single-phase ledgers lack scope information. Newer answers may only
+// be reused while the actor retains every grant used to produce them.
+export function coversCompletedPhases(scopes: string[], completed: CompletedPhase[] = []) {
+  return completed.every(
+    (phase) => phase.accessScopes?.every((scope) => scopes.includes(scope)) ?? true,
+  );
+}
+
+export function outputPartition(output: WorkflowOutput) {
+  if (output.status === 'completed') return 'complete';
+  if (output.status === 'needs_correction') return 'plan';
+  return output.failure?.partition ?? 'run';
+}

@@ -18,6 +18,7 @@ import {
   onboardingSystemPrompt,
   parseGroundedAnswer,
 } from './groundedPrompt';
+import { isHobbyProfile } from '../../deploymentProfile';
 import { openAiFetch } from './providerFetch';
 
 export interface OpenAiAnswerProviderConfig {
@@ -32,7 +33,7 @@ export class OpenAiAnswerProvider implements AnswerProvider {
   constructor(private readonly config: OpenAiAnswerProviderConfig) {}
 
   async answer(input: AnswerRequest): Promise<AnswerResult> {
-    if (!this.config.apiKey) {
+    if (isHobbyProfile() || !this.config.apiKey) {
       throw providerError(this.config, {
         errorName: 'AiProviderConfigurationError',
         stage: 'provider_configuration',
@@ -95,7 +96,7 @@ export class OpenAiAnswerProvider implements AnswerProvider {
   }
 
   async generateStructured(input: StructuredOutputRequest): Promise<StructuredOutputResult> {
-    if (!this.config.apiKey) {
+    if (isHobbyProfile() || !this.config.apiKey) {
       throw providerError(this.config, {
         errorName: 'AiProviderConfigurationError',
         stage: 'provider_configuration',

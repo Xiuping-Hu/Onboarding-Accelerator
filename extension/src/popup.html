@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Onboarding draft</title>
+    <link rel="stylesheet" href="popup.css" />
+    <script type="module" src="popup.js"></script>
+  </head>
+  <body>
+    <header>
+      <span class="mark" aria-hidden="true">OA</span>
+      <h1>Onboarding draft</h1>
+    </header>
+    <section aria-labelledby="destination">
+      <div class="row">
+        <strong id="destination">Workspace</strong>
+        <button id="pair" type="button" disabled>Connect this tab</button>
+      </div>
+      <div id="url"></div>
+      <p id="guide">Connect from your signed-in workspace first.</p>
+    </section>
+    <div class="row actions">
+      <button id="pick" type="button" disabled>Pick an element</button>
+      <button id="read" type="button" disabled>Use selection</button>
+    </div>
+    <label for="draft">Your description</label>
+    <textarea
+      id="draft"
+      rows="5"
+      placeholder="Select a short passage on a page, or type a question here."
+      autocomplete="off"
+      spellcheck="false"
+      aria-describedby="count issue"
+    ></textarea>
+    <div class="row">
+      <span id="count">0 / 1,000</span>
+      <button id="clear" type="button" disabled>Clear</button>
+    </div>
+    <p id="issue" role="alert"></p>
+    <label class="consent">
+      <input id="confirm" type="checkbox" disabled />
+      I reviewed this draft. It contains no private information or credentials.
+    </label>
+    <button id="open" type="button" disabled>Open draft in workspace</button>
+    <p id="status" role="status"></p>
+    <footer>
+      The draft briefly appears in the workspace URL. Only you can send it from there.
+    </footer>
+  </body>
+</html>

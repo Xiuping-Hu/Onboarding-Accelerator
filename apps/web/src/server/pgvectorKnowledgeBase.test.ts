@@ -57,6 +57,27 @@ void test('PgvectorKnowledgeBase skips database lookup without an embedding', as
   assert.equal(queryCount, 0);
 });
 
+void test('invalid query embeddings neither hit the index nor poison subsequent valid requests', async () => {
+  let attempts = 0;
+  let reads = 0;
+  const db = {
+    $queryRaw: async () => {
+      reads++;
+      return [];
+    },
+  } as unknown as PrismaDatabase;
+  const vectors = [
+    [0, 0],
+    [Number.NaN, 0],
+    [Number.POSITIVE_INFINITY, 1],
+    [1, 0],
+  ];
+  const kb = new PgvectorKnowledgeBase(db, { embed: async () => vectors[attempts++] });
+  for (let i = 0; i < vectors.length; i++) await kb.retrieve('access');
+  assert.equal(reads, 1);
+  assert.equal(attempts, 4);
+});
+
 void test('PgvectorKnowledgeBase resolves chunk and stable root source identities deterministically', async () => {
   const queries: Prisma.Sql[] = [];
   const db = {

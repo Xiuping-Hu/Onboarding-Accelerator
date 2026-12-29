@@ -1,6 +1,8 @@
 import type { AnswerProvider } from '../../core/ports/answerProvider';
 import type { ServerConfig } from '../../config';
+import { isHobbyProfile } from '../../deploymentProfile';
 import { DeepSeekAnswerProvider } from './deepSeekAnswerProvider';
+import { ExcerptAnswerProvider } from './excerptAnswerProvider';
 import { OpenAiAnswerProvider } from './openAiAnswerProvider';
 
 export type AnswerProviderStrategyConfig = Pick<
@@ -39,5 +41,6 @@ const answerProviderStrategies: Record<
 };
 
 export function createAnswerProvider(config: AnswerProviderStrategyConfig): AnswerProvider {
+  if (isHobbyProfile()) return new ExcerptAnswerProvider();
   return answerProviderStrategies[config.aiProvider](config);
 }

@@ -1,5 +1,6 @@
 import type {
   CreateKnowledgeMapDraftInput,
+  FeedbackSessionCheck,
   KnowledgeMapRepositoryPort,
 } from '../../knowledgeMapService';
 
@@ -39,15 +40,16 @@ export class KnowledgeMapService {
       comment?: string;
     },
     actorUserId: string,
+    session?: FeedbackSessionCheck,
   ) {
-    return this.repository.submitFeedback(input, actorUserId);
+    return this.repository.submitFeedback(input, actorUserId, session);
   }
 
   accessScopesFor(accountId: string) {
     return this.repository.accessScopesFor(accountId);
   }
 
-  resolveSource(sourceId: string, accessScopes: string[]) {
-    return this.repository.resolveSource(sourceId, accessScopes);
+  resolveSource(sourceId: string, accessScopes: string[], sectionKey?: string) {
+    return this.repository.resolveSource(sourceId, accessScopes, sectionKey);
   }
 }

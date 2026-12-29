@@ -1,6 +1,7 @@
 import type { Controller } from '../../core/http/controller';
 import { httpResult } from '../../core/http/httpResult';
 import { createRagRuntime } from '../../ragIngestion/runtime';
+import { reserveHobbyAction } from '../../hobbyBudget';
 import { authorizeVercelCron, runVercelCronHeartbeat } from '../../ragIngestion/vercelCron';
 
 export function createRagIngestionCronController() {
@@ -15,6 +16,14 @@ export function createRagIngestionCronController() {
 
     // Keep the shared database client alive so warm serverless invocations can reuse its pool.
     const ragRuntime = createRagRuntime();
+    const budget = await reserveHobbyAction(ragRuntime.database, 'background');
+    if (budget && !budget.allowed) {
+      const unavailable = budget.state === 'unavailable';
+      return noStore(
+        { ok: !unavailable, skipped: 'hobby_budget', state: budget.state },
+        unavailable ? 503 : 200,
+      );
+    }
     const result = await runVercelCronHeartbeat(ragRuntime);
     const latestRun = result.worker.processed
       ? undefined

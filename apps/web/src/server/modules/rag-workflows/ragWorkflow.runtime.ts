@@ -1,11 +1,20 @@
 import { Mastra } from '@mastra/core';
 import { PostgresStore } from '@mastra/pg';
 import type { ServerConfig } from '../../config';
+import { outputPartition } from './ragWorkflow.contracts';
 import type { RagWorkflowRepository } from './ragWorkflow.repository';
 import { createRagWorkflows, type RagWorkflowDependencies } from './ragWorkflow.workflow';
 
 interface CreateRagWorkflowRuntimeOptions {
-  config: ServerConfig;
+  config: Pick<
+    ServerConfig,
+    | 'databaseUrl'
+    | 'postgresSsl'
+    | 'mastraStorageSchema'
+    | 'mastraStorageDisableInit'
+    | 'mastraPostgresPoolMax'
+    | 'mastraSnapshotRetentionDays'
+  >;
   repository: RagWorkflowRepository;
   dependencies: Omit<RagWorkflowDependencies, 'audit' | 'onFinish'>;
 }
@@ -34,10 +43,10 @@ export function createRagWorkflowRuntime(options: CreateRagWorkflowRuntimeOption
       });
     },
     onFinish: async ({ runId, status, result, errorCode }) => {
-      if (status === 'success' && result) {
+      if (status === 'success' && result && result.status !== 'needs_correction') {
         await options.repository.update(runId, {
           status: result.status === 'completed' ? 'completed' : 'failed',
-          currentPartition: result.status === 'completed' ? 'complete' : 'run',
+          currentPartition: outputPartition(result),
           planRevision: result.plan.revision,
           refinement: result.refined,
           plan: result.plan,

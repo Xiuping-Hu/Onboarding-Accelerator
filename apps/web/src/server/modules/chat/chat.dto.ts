@@ -1,10 +1,11 @@
 import type { ChatResponse } from '@onboarding/shared';
 import { z } from 'zod';
+import { assistantMessage } from '../assistant/assistantInput';
 
-export const ChatParamsSchema = z.object({ sessionId: z.string().min(1) });
+export { SessionIdParamsSchema as ChatParamsSchema } from '../sessions/session.dto';
 
 export const ChatBodySchema = z.object({
-  message: z.string().min(1),
+  message: assistantMessage(),
   webSearchEnabled: z.boolean().optional(),
   referencedNodeId: z.string().optional(),
 });

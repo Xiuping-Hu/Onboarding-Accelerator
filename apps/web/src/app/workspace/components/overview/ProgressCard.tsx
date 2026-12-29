@@ -1,7 +1,12 @@
 import React from 'react';
 import type { WorkspaceProgressState } from '@/features/workspace/workspaceDashboardModel';
 import { cn } from '@/lib/utils';
-import { DashboardEmptyState, DashboardSkeleton, dashboardCardClass } from './DashboardState';
+import {
+  DashboardEmptyState,
+  ProgressSkeleton,
+  dashboardCardClass,
+  progressGridClass,
+} from './DashboardState';
 import { focusRoadmap } from './RoadmapSection';
 
 export function ProgressCard({
@@ -12,7 +17,7 @@ export function ProgressCard({
   progress: WorkspaceProgressState;
 }) {
   if (isLoading && progress.status === 'unavailable') {
-    return <DashboardSkeleton ariaLabel="Loading onboarding progress" />;
+    return <ProgressSkeleton />;
   }
 
   if (progress.status !== 'ready') {
@@ -24,10 +29,10 @@ export function ProgressCard({
         <DashboardEmptyState
           description={
             progress.status === 'empty'
-              ? progress.message
+              ? 'Progress will appear when your roadmap is ready.'
               : 'Progress cannot be calculated until a complete roadmap is available.'
           }
-          title={progress.status === 'empty' ? 'Roadmap is being prepared' : 'Progress unavailable'}
+          title={progress.status === 'empty' ? 'Progress pending' : 'Progress unavailable'}
         />
       </section>
     );
@@ -39,7 +44,7 @@ export function ProgressCard({
       <h2 className="m-0 text-base font-bold text-workspace-heading" id="progress-heading">
         Onboarding Progress
       </h2>
-      <div className="mt-5 grid grid-cols-[136px_minmax(0,1fr)] items-center gap-7 max-md:grid-cols-1">
+      <div className={progressGridClass}>
         <div
           aria-label={`${summary.percentComplete}% complete, ${summary.completedTaskCount} of ${summary.totalTaskCount} tasks completed`}
           className="relative size-32 justify-self-center"

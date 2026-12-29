@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Prisma } from '@/generated/prisma/client';
 import type { ServerConfig } from '../../config';
+import { isHobbyProfile } from '../../deploymentProfile';
 import { embeddingProfileFor } from '../../embeddingProfile';
 import type { PrismaTransaction } from '../../infrastructure/prisma/prismaTypes';
 import { hashCanonical } from './canonical';
@@ -49,7 +50,8 @@ export function staticRoadmapPublicationConfigFromEnv(): StaticRoadmapConfig {
   const provider = process.env.AI_PROVIDER === 'deepseek' ? 'deepseek' : 'openai';
   return {
     enabled: process.env.STATIC_ROADMAP_ENABLED === 'true',
-    refreshClaimsEnabled: process.env.STATIC_ROADMAP_REFRESH_CLAIMS_ENABLED !== 'false',
+    refreshClaimsEnabled:
+      !isHobbyProfile() && process.env.STATIC_ROADMAP_REFRESH_CLAIMS_ENABLED !== 'false',
     authoritativeSourceId:
       process.env.STATIC_ROADMAP_AUTHORITATIVE_SOURCE_ID?.trim() || 'tax-consulting-sharepoint',
     embeddingProfileId: embeddingProfileFor(
@@ -110,6 +112,10 @@ export async function enqueueStaticRoadmapRefreshForPublication(
     );
   }
 
+  // Paused generation must still suspend an existing roadmap if access is revoked.
+  if (isHobbyProfile() && source.enabled && source.accessScope === 'all_users') {
+    return { kind: 'ignored' };
+  }
   const root = await transaction.onboardingRoadmap.upsert({
     where: { key: DEFAULT_STATIC_ROADMAP_KEY },
     create: { id: randomUUID(), key: DEFAULT_STATIC_ROADMAP_KEY },

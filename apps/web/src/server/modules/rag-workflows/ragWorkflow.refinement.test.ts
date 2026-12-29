@@ -42,6 +42,7 @@ void test('refinement replaces pronouns and normalizes approved terminology', ()
   const refined = refineInput(input, buildRefinementContext(baseSession, input));
 
   assert.equal(refined.status, 'ready');
+  assert.equal(refined.intent, 'execute');
   assert.match(refined.canonicalRequest, /Wayfinder onboarding checklist/);
   assert.match(refined.canonicalRequest, /onboarding plan/);
   assert.match(refined.canonicalRequest, /Wayfinder/);
@@ -78,4 +79,38 @@ void test('refinement routes a short greeting without asking for workflow detail
   assert.equal(refined.status, 'ready');
   assert.deepEqual(refined.missingFields, []);
   assert.equal(refined.intent, 'answer');
+});
+
+void test('intent distinguishes instructions, locations, drafts and actions even with embedded verbs', () => {
+  for (const [message, intent] of [
+    ['How do I update my onboarding plan?', 'answer'],
+    ['Show me how to change my password.', 'answer'],
+    ['Where can I find the plan update policy?', 'navigate'],
+    ['Find the draft onboarding handbook.', 'navigate'],
+    ['Draft an email to send to my manager.', 'draft'],
+    ['Please update my onboarding plan.', 'execute'],
+    ['Can you publish the draft for me?', 'execute'],
+    ['What is the IT onboarding process?', 'answer'],
+  ] as const) {
+    const refined = refineInput(
+      { sessionId: baseSession.id, message, webSearchEnabled: false, clientRequestId: 'intent' },
+      {},
+    );
+    assert.equal(refined.intent, intent, message);
+    assert.equal(refined.status, 'ready', message);
+  }
+});
+
+void test('reference titles cannot change an informational request into an action', () => {
+  const refined = refineInput(
+    {
+      sessionId: baseSession.id,
+      message: 'Explain it.',
+      webSearchEnabled: false,
+      clientRequestId: 'reference',
+    },
+    { referencedEntity: { title: 'Delete and publish payroll', evidenceRef: 'guide-node:1' } },
+  );
+  assert.equal(refined.intent, 'answer');
+  assert.match(refined.canonicalRequest, /Delete and publish payroll/);
 });

@@ -1,3 +1,5 @@
 import { createRouteHandler } from '@/server/core/http/createRouteHandler';
 
-export const POST = createRouteHandler('authenticated', (controllers) => controllers.ask.ask);
+export const POST = createRouteHandler('authenticated', (controllers) => controllers.ask.ask, {
+  expensive: true,
+});

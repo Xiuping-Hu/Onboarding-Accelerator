@@ -34,6 +34,13 @@ export interface CreateKnowledgeMapDraftInput {
   draft: RagKnowledgeMapDraft;
 }
 
+/** Server-side proof of which session revision and message references GuideService checked. */
+export interface FeedbackSessionCheck {
+  id: string;
+  revision: number;
+  messageNodeIds: readonly string[];
+}
+
 export interface KnowledgeMapRepositoryPort {
   getPublished(accessScopes: string[], mapId?: string): Promise<PublishedKnowledgeMap>;
   proposeFromSources(objective: string, sourceIds: string[]): Promise<RagKnowledgeMapDraft>;
@@ -66,9 +73,14 @@ export interface KnowledgeMapRepositoryPort {
       comment?: string;
     },
     actorUserId: string,
+    session?: FeedbackSessionCheck,
   ): Promise<void>;
   accessScopesFor(accountId: string): Promise<string[]>;
-  resolveSource(sourceId: string, accessScopes: string[]): Promise<SourceProvenance | null>;
+  resolveSource(
+    sourceId: string,
+    accessScopes: string[],
+    sectionKey?: string,
+  ): Promise<SourceProvenance | null>;
 }
 
 type VersionRow = {
@@ -107,13 +119,16 @@ type ProposalSourceRow = {
 };
 
 export class PrismaKnowledgeMapRepository implements KnowledgeMapRepositoryPort {
-  constructor(private readonly db: PrismaClient) {}
+  constructor(
+    private readonly db: PrismaClient,
+    private readonly enabledScopes: readonly string[] = ['all_users'],
+  ) {}
 
   async getPublished(accessScopes: string[], mapId?: string): Promise<PublishedKnowledgeMap> {
     const version = await this.findPublishedVersion(accessScopes, mapId);
-    const nodes = await this.loadNodes(version.version_id, accessScopes);
+    const { nodes, hiddenEdges } = await this.loadNodes(version.version_id, accessScopes);
     const allowedIds = new Set(nodes.map((node) => node.id));
-    const edges = await this.loadEdges(version.version_id, allowedIds);
+    const edges = await this.loadEdges(version.version_id, allowedIds, hiddenEdges);
 
     return {
       id: version.map_id,
@@ -128,15 +143,20 @@ export class PrismaKnowledgeMapRepository implements KnowledgeMapRepositoryPort 
 
   async proposeFromSources(objective: string, sourceIds: string[]): Promise<RagKnowledgeMapDraft> {
     const sources = await this.db.knowledgeSource.findMany({
-      where: { id: { in: sourceIds }, currentVersionId: { not: null } },
-      include: { currentVersion: true },
+      where: {
+        id: { in: sourceIds },
+        enabled: true,
+        currentVersion: { is: { status: 'published' } },
+      },
+      select: { id: true, title: true, owner: true, currentVersion: { select: { id: true } } },
+      orderBy: { id: 'asc' },
     });
     const rows: ProposalSourceRow[] = [];
     for (const source of sources) {
       if (!source.currentVersion) continue;
       const chunk = await this.db.knowledgeChunk.findFirst({
         where: { sourceId: source.id, sourceVersionId: source.currentVersion.id },
-        orderBy: { updatedAt: 'desc' },
+        orderBy: [{ updatedAt: 'desc' }, { id: 'asc' }],
         select: { excerpt: true },
       });
       if (chunk) {
@@ -202,7 +222,7 @@ export class PrismaKnowledgeMapRepository implements KnowledgeMapRepositoryPort 
     nodeId: string,
     accessScopes: string[],
   ): Promise<KnowledgeMapNodeDetail> {
-    const nodes = await this.loadNodes(mapVersionId, accessScopes, nodeId);
+    const { nodes } = await this.loadNodes(mapVersionId, accessScopes, { nodeId });
     const node = nodes[0];
     if (!node) throw new KnowledgeMapNotFoundError();
     return node;
@@ -215,38 +235,7 @@ export class PrismaKnowledgeMapRepository implements KnowledgeMapRepositoryPort 
   ): Promise<KnowledgeMapNodeDetail[]> {
     const normalized = query.trim();
     if (!normalized) return [];
-    const nodes = await this.db.knowledgeMapNode.findMany({
-      where: {
-        mapVersionId,
-        accessScope: { in: accessScopes },
-        OR: [
-          { title: { contains: normalized, mode: 'insensitive' } },
-          { summary: { contains: normalized, mode: 'insensitive' } },
-        ],
-      },
-      orderBy: [{ displayOrder: 'asc' }, { title: 'asc' }],
-      take: 20,
-    });
-    const health = await this.db.knowledgeMapEvidenceHealth.findMany({
-      where: { mapVersionId, targetType: 'node', targetId: { in: nodes.map((node) => node.id) } },
-    });
-    const healthById = new Map(health.map((item) => [item.targetId, item.state]));
-    const rows: NodeRow[] = nodes.map((node) => ({
-      id: node.id,
-      stable_key: node.stableKey,
-      kind: node.kind as KnowledgeMapNodeDetail['kind'],
-      title: node.title,
-      summary: node.summary,
-      owner: node.owner,
-      controlling_document_required: node.controllingDocumentRequired,
-      evidence_health:
-        (healthById.get(node.id) as KnowledgeEvidenceHealth | undefined) ?? 'needs_review',
-    }));
-    const sources = await this.loadSources(
-      rows.map((row) => row.id),
-      accessScopes,
-    );
-    return rows.map((row) => toNode(row, sources.get(row.id) ?? []));
+    return (await this.loadNodes(mapVersionId, accessScopes, { query: normalized })).nodes;
   }
 
   async createDraft(
@@ -324,53 +313,148 @@ export class PrismaKnowledgeMapRepository implements KnowledgeMapRepositoryPort 
       comment?: string;
     },
     actorUserId: string,
+    session?: FeedbackSessionCheck,
   ): Promise<void> {
-    await this.db.knowledgeMapFeedback.create({
-      data: {
-        id: randomUUID(),
-        mapVersionId: input.mapVersionId,
-        nodeId: input.nodeId,
-        messageId: input.messageId,
-        category: input.category,
-        comment: input.comment,
-        createdBy: actorUserId,
-      },
-    });
+    if (
+      !this.enabledScopes.length ||
+      !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(actorUserId) ||
+      (input.messageId && !session?.messageNodeIds.length)
+    ) {
+      throw new KnowledgeMapNotFoundError();
+    }
+    const targets = new Set(session?.messageNodeIds);
+    if (input.nodeId) targets.add(input.nodeId);
+
+    // The two feedback foreign keys do not establish that the node belongs to
+    // the version. Check all targets, including message-only references, in the
+    // insert snapshot and hold the matched rows against updates until it finishes.
+    const inserted = await this.db.$executeRaw`
+      WITH actor AS MATERIALIZED (
+        SELECT id::text AS id, microsoft_tenant_id FROM users
+        WHERE id = ${actorUserId}::uuid AND is_active FOR SHARE
+      ), assignments AS MATERIALIZED (
+        SELECT m.access_scope, m.tenant_id FROM knowledge_audience_memberships m
+        JOIN actor u ON u.id = m.account_id
+        WHERE m.valid_from <= statement_timestamp()
+          AND (m.valid_until IS NULL OR m.valid_until > statement_timestamp())
+        FOR SHARE OF m
+      ), scopes AS MATERIALIZED (
+        -- As in accessScopesFor, only the absence of active assignments permits
+        -- all_users fallback. Tenant and deployment filters are applied afterwards.
+        SELECT coalesce(a.access_scope, 'all_users') AS scope
+        FROM actor u LEFT JOIN assignments a ON true
+        WHERE (a.tenant_id IS NULL OR a.tenant_id = u.microsoft_tenant_id)
+          AND coalesce(a.access_scope, 'all_users') = ANY(${[...this.enabledScopes]}::text[])
+      ), publication AS MATERIALIZED (
+        SELECT v.id FROM knowledge_maps m
+        JOIN knowledge_map_versions v ON v.map_id = m.id AND v.id = m.current_version_id
+        WHERE v.status = 'published' AND m.default_access_scope IN (SELECT scope FROM scopes)
+        ORDER BY m.updated_at DESC LIMIT 1 FOR SHARE OF m, v
+      ), visible AS MATERIALIZED (
+        SELECT id FROM knowledge_map_nodes
+        WHERE map_version_id = ${input.mapVersionId} AND id = ANY(${[...targets]}::text[])
+          AND access_scope IN (SELECT scope FROM scopes)
+        FOR SHARE
+      )
+      INSERT INTO knowledge_map_feedback (id, map_version_id, node_id, message_id, category, comment, created_by)
+      SELECT ${randomUUID()}, p.id, ${input.nodeId ?? null}, ${input.messageId ?? null},
+        ${input.category}, ${input.comment ?? null}, ${actorUserId}
+      FROM publication p
+      WHERE p.id = ${input.mapVersionId} AND (SELECT count(*) FROM visible) = ${targets.size}
+        AND (${session === undefined} OR EXISTS (
+          SELECT 1 FROM onboarding_sessions
+          WHERE id = ${session?.id ?? null}::uuid AND owner_id = ${actorUserId}
+            AND revision = ${session?.revision ?? null}::bigint
+          FOR SHARE
+        ))
+    `;
+    if (inserted !== 1) throw new KnowledgeMapNotFoundError();
   }
 
   async accessScopesFor(accountId: string): Promise<string[]> {
-    const now = new Date();
-    const memberships = await this.db.knowledgeAudienceMembership.findMany({
-      where: {
-        accountId,
-        validFrom: { lte: now },
-        OR: [{ validUntil: null }, { validUntil: { gt: now } }],
-      },
-      select: { accessScope: true },
-    });
-    return memberships.length ? memberships.map((row) => row.accessScope) : ['all_users'];
+    if (
+      !this.enabledScopes.length ||
+      !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(accountId)
+    )
+      return [];
+    // One snapshot for account activation, assignment expiry and tenant identity.
+    // A disallowed assignment must never be replaced by a more permissive scope.
+    const memberships = await this.db.$queryRaw<Array<{ scope: string }>>`
+      select coalesce(m.access_scope, 'all_users') as scope
+      from users u
+      left join knowledge_audience_memberships m
+        on m.account_id = u.id::text
+        and m.valid_from <= current_timestamp
+        and (m.valid_until is null or m.valid_until > current_timestamp)
+      where u.id = ${accountId}::uuid and u.is_active
+        and (m.tenant_id is null or m.tenant_id = u.microsoft_tenant_id)
+      order by scope
+    `;
+    return memberships
+      .map((row) => row.scope)
+      .filter((scope) => this.enabledScopes.includes(scope));
   }
 
-  async resolveSource(sourceId: string, accessScopes: string[]): Promise<SourceProvenance | null> {
+  async resolveSource(
+    sourceId: string,
+    accessScopes: string[],
+    sectionKey?: string,
+  ): Promise<SourceProvenance | null> {
     const source = await this.db.knowledgeSource.findFirst({
-      where: { id: sourceId, accessScope: { in: accessScopes } },
-      select: { id: true, title: true, uri: true, accessScope: true },
+      where: {
+        id: sourceId,
+        enabled: true,
+        currentVersion: { is: { sourceId, status: 'published' } },
+        accessScope: { in: accessScopes },
+      },
+      select: { id: true, title: true, uri: true, accessScope: true, currentVersionId: true },
     });
-    if (!source) return null;
+    if (!source?.currentVersionId) return null;
 
-    const chunk = await this.db.knowledgeChunk.findFirst({
-      where: { sourceId: source.id },
-      orderBy: { updatedAt: 'desc' },
-      select: { excerpt: true },
+    const chunks = await this.db.knowledgeChunk.findMany({
+      where: {
+        sourceId: source.id,
+        sourceVersionId: source.currentVersionId,
+        // Older bindings store the heading column, newer ones use the structural key.
+        ...(sectionKey
+          ? { OR: [{ sectionKey }, { metadata: { path: ['sectionKey'], equals: sectionKey } }] }
+          : {}),
+      },
+      orderBy: { id: 'asc' },
+      take: sectionKey ? 2 : 1,
+      select: { excerpt: true, uri: true, metadata: true, sectionKey: true },
     });
+    // A legacy heading may refer to multiple passages. It is authoritative but
+    // ambiguous, so another retrieval method must not choose one on its behalf.
+    if (chunks.length > 1) throw new KnowledgeMapNotFoundError();
+    const [chunk] = chunks;
+    if (!chunk) return null;
+    const metadata =
+      chunk.metadata && typeof chunk.metadata === 'object' && !Array.isArray(chunk.metadata)
+        ? chunk.metadata
+        : {};
+    const scope = metadata.accessScope;
+    if (scope !== undefined && (typeof scope !== 'string' || !accessScopes.includes(scope)))
+      return null;
 
     return {
       id: source.id,
       title: source.title,
-      excerpt: chunk?.excerpt ?? 'Approved company knowledge source.',
-      uri: source.uri,
+      excerpt: chunk.excerpt,
+      uri: chunk.uri ?? source.uri,
       sourceType: 'knowledge_base',
-      metadata: { rootSourceId: source.id, accessScope: source.accessScope },
+      metadata: {
+        rootSourceId: source.id,
+        sourceId: source.id,
+        sourceVersionId: source.currentVersionId,
+        accessScope: source.accessScope,
+        sectionKey:
+          sectionKey ??
+          (typeof metadata.sectionKey === 'string'
+            ? metadata.sectionKey
+            : (chunk.sectionKey ?? undefined)),
+        section: typeof metadata.section === 'string' ? metadata.section : undefined,
+      },
     };
   }
 
@@ -397,15 +481,35 @@ export class PrismaKnowledgeMapRepository implements KnowledgeMapRepositoryPort 
   private async loadNodes(
     mapVersionId: string,
     accessScopes: string[],
-    nodeId?: string,
-  ): Promise<KnowledgeMapNodeDetail[]> {
+    { nodeId, query }: { nodeId?: string; query?: string } = {},
+  ) {
+    // A summary can itself contain an extracted passage. Removing the link alone
+    // would still expose text after its source was withdrawn or superseded.
+    const { sources, hiddenNodes, hiddenEdges } = await readBindings(
+      this.db,
+      mapVersionId,
+      accessScopes,
+    );
     const nodes = await this.db.knowledgeMapNode.findMany({
       where: {
         mapVersionId,
+        mapVersion: {
+          status: 'published',
+          map: { currentVersionId: mapVersionId, defaultAccessScope: { in: accessScopes } },
+        },
         accessScope: { in: accessScopes },
-        ...(nodeId ? { id: nodeId } : {}),
+        id: { ...(nodeId !== undefined ? { equals: nodeId } : {}), notIn: [...hiddenNodes] },
+        ...(query
+          ? {
+              OR: [
+                { title: { contains: query, mode: 'insensitive' as const } },
+                { summary: { contains: query, mode: 'insensitive' as const } },
+              ],
+            }
+          : {}),
       },
       orderBy: [{ displayOrder: 'asc' }, { title: 'asc' }],
+      ...(query ? { take: 20 } : {}),
     });
     const health = await this.db.knowledgeMapEvidenceHealth.findMany({
       where: { mapVersionId, targetType: 'node', targetId: { in: nodes.map((node) => node.id) } },
@@ -422,48 +526,13 @@ export class PrismaKnowledgeMapRepository implements KnowledgeMapRepositoryPort 
       evidence_health:
         (healthById.get(node.id) as KnowledgeEvidenceHealth | undefined) ?? 'needs_review',
     }));
-    const sources = await this.loadSources(
-      rows.map((row) => row.id),
-      accessScopes,
-    );
-    return rows.map((row) => toNode(row, sources.get(row.id) ?? []));
+    return { nodes: rows.map((row) => toNode(row, sources.get(row.id) ?? [])), hiddenEdges };
   }
 
-  private async loadSources(
-    nodeIds: string[],
-    accessScopes: string[],
-  ): Promise<Map<string, SourceProvenance[]>> {
-    const byNode = new Map<string, SourceProvenance[]>();
-    if (!nodeIds.length) return byNode;
-    const bindings = await this.db.knowledgeMapSourceBinding.findMany({
-      where: { nodeId: { in: nodeIds }, source: { accessScope: { in: accessScopes } } },
-      include: { source: true },
-    });
-    for (const binding of bindings) {
-      if (!binding.nodeId) continue;
-      const sources = byNode.get(binding.nodeId) ?? [];
-      sources.push({
-        id: binding.source.id,
-        title: binding.source.title,
-        excerpt: binding.sectionKey
-          ? `Section: ${binding.sectionKey}`
-          : 'Approved company knowledge source.',
-        uri: binding.source.uri,
-        sourceType: 'knowledge_base',
-        metadata: {
-          sourceVersionId: binding.sourceVersionId ?? undefined,
-          sectionKey: binding.sectionKey ?? undefined,
-        },
-      });
-      byNode.set(binding.nodeId, sources);
-    }
-    return byNode;
-  }
-
-  private async loadEdges(mapVersionId: string, allowedIds: Set<string>) {
+  private async loadEdges(mapVersionId: string, allowedIds: Set<string>, hiddenEdges: Set<string>) {
     if (!allowedIds.size) return [];
     const edges = await this.db.knowledgeMapEdge.findMany({
-      where: { mapVersionId },
+      where: { mapVersionId, id: { notIn: [...hiddenEdges] } },
       orderBy: [{ displayOrder: 'asc' }, { id: 'asc' }],
     });
     return edges
@@ -483,6 +552,63 @@ export class PrismaKnowledgeMapRepository implements KnowledgeMapRepositoryPort 
         ...(edge.rationale ? { rationale: edge.rationale } : {}),
       }));
   }
+}
+
+async function readBindings(db: PrismaDatabase, mapVersionId: string, accessScopes?: string[]) {
+  const sources = new Map<string, SourceProvenance[]>();
+  const hiddenNodes = new Set<string>();
+  const hiddenEdges = new Set<string>();
+  const bindings = await db.knowledgeMapSourceBinding.findMany({
+    where: { mapVersionId },
+    select: {
+      nodeId: true,
+      edgeId: true,
+      sectionKey: true,
+      sourceVersionId: true,
+      source: {
+        select: {
+          id: true,
+          enabled: true,
+          accessScope: true,
+          title: true,
+          uri: true,
+          currentVersionId: true,
+        },
+      },
+      sourceVersion: { select: { sourceId: true, status: true } },
+    },
+  });
+  for (const { source, sourceVersion, sourceVersionId, nodeId, edgeId, sectionKey } of bindings) {
+    // Older manual references may be unversioned. A pinned reference must never
+    // follow a changed source pointer implicitly.
+    if (
+      !source.enabled ||
+      (accessScopes && !accessScopes.includes(source.accessScope)) ||
+      (sourceVersionId !== null &&
+        (sourceVersionId !== source.currentVersionId ||
+          sourceVersion?.sourceId !== source.id ||
+          sourceVersion.status !== 'published'))
+    ) {
+      if (nodeId) hiddenNodes.add(nodeId);
+      if (edgeId) hiddenEdges.add(edgeId);
+      continue;
+    }
+    if (!nodeId || !accessScopes) continue;
+    const entries = sources.get(nodeId) ?? [];
+    entries.push({
+      id: source.id,
+      title: source.title,
+      excerpt: sectionKey ? `Section: ${sectionKey}` : 'Approved company knowledge source.',
+      uri: source.uri,
+      sourceType: 'knowledge_base',
+      metadata: {
+        sourceVersionId: sourceVersionId ?? undefined,
+        sectionKey: sectionKey ?? undefined,
+      },
+    });
+    sources.set(nodeId, entries);
+  }
+  return { sources, hiddenNodes, hiddenEdges };
 }
 
 const roadmapDomains: Array<{
@@ -731,6 +857,15 @@ async function validateVersion(
   });
   if (ungrounded !== 0) {
     return { valid: false, message: 'Every published node requires authoritative evidence.' };
+  }
+  // Hold the same source rows the ingestion writer locks when replacing a publication.
+  await db.$queryRaw`
+    SELECT id FROM knowledge_sources
+    WHERE id IN (SELECT source_id FROM knowledge_map_source_bindings WHERE map_version_id = ${versionId})
+    ORDER BY id FOR SHARE`;
+  const { hiddenNodes, hiddenEdges } = await readBindings(db, versionId);
+  if (hiddenNodes.size || hiddenEdges.size) {
+    return { valid: false, message: 'Draft evidence is no longer current. Review a new proposal.' };
   }
   return { valid: true, message: '' };
 }

@@ -1,15 +1,22 @@
 import { dirname, join } from 'node:path';
+import { ZodError } from 'zod';
 import { PrismaAuthSessionRepository } from '../authSessionRepository';
 import { loadConfig } from '../config';
+import { AppError } from '../core/errors/appError';
 import { LocalHashEmbeddingService, OpenAiEmbeddingService } from '../embeddingService';
 import { createAnswerProvider } from '../infrastructure/ai/answerProviderFactory';
 import { getPrismaClient } from '../infrastructure/prisma/prismaClient';
 import { PrismaReadinessProbe } from '../infrastructure/prisma/prismaReadiness';
-import { PrismaKnowledgeMapRepository } from '../knowledgeMapService';
+import {
+  KnowledgeMapNotFoundError,
+  KnowledgeMapValidationError,
+  PrismaKnowledgeMapRepository,
+} from '../knowledgeMapService';
 import { PrismaLoginAuditRepository, NoopLoginAuditRepository } from '../loginAuditRepository';
 import { ConsoleLogService, FileLogService } from '../logService';
 import { createAskController } from '../modules/ask/ask.controller';
 import { AskService } from '../modules/ask/ask.service';
+import { GroundedAnswerCache } from '../modules/assistant/answerCache';
 import { createAuthController } from '../modules/auth/auth.controller';
 import { AuthService } from '../modules/auth/auth.service';
 import { createChatController } from '../modules/chat/chat.controller';
@@ -48,7 +55,7 @@ import {
 import { createRagWorkflowRuntime } from '../modules/rag-workflows/ragWorkflow.runtime';
 import { RagWorkflowService } from '../modules/rag-workflows/ragWorkflow.service';
 import { createWorkflowToolRegistry } from '../modules/rag-workflows/ragWorkflow.tools';
-import { FileSessionRepository } from '../sessionRepository';
+import { FileSessionRepository, SessionNotFoundError } from '../sessionRepository';
 import { PrismaUserRepository } from '../userRepository';
 import { DisabledWebSearchProvider } from '../webSearchProvider';
 import { SourceLinkService } from '../sourceLinkService';
@@ -71,13 +78,18 @@ export function createAppContainer() {
     config.sessionStore === 'postgres' && prisma
       ? new PrismaSessionRepository(prisma)
       : new FileSessionRepository(config.sessionStorePath);
+  const knowledge = prisma
+    ? new PrismaKnowledgeMapRepository(prisma, config.ragAllowedAccessScopes)
+    : undefined;
   const knowledgeMaps =
-    config.ragKnowledgeMapEnabled && prisma
-      ? new KnowledgeMapService(new PrismaKnowledgeMapRepository(prisma))
-      : undefined;
+    config.ragKnowledgeMapEnabled && knowledge ? new KnowledgeMapService(knowledge) : undefined;
   const logs =
     process.env.VERCEL === '1' ? new ConsoleLogService() : new FileLogService(config.logStorePath);
   const answers = createAnswerProvider(config);
+  const answerCache = new GroundedAnswerCache(
+    { maxEntries: config.ragCacheMaxEntries, ttlMs: config.ragCacheTtlMs },
+    logs,
+  );
   const embeddings =
     config.embeddingProvider === 'local'
       ? new LocalHashEmbeddingService()
@@ -95,6 +107,11 @@ export function createAppContainer() {
           config.ragVectorLimit,
           config.ragAllowedAccessScopes,
           config.embeddingProfile,
+          {
+            minScore: config.ragVectorMinScore,
+            maxEntries: config.ragCacheMaxEntries,
+            ttlMs: config.ragCacheTtlMs,
+          },
         )
       : undefined;
   const rag = new RagService(
@@ -102,22 +119,11 @@ export function createAppContainer() {
     config.ragInputAdaptersEnabled ? createConfiguredRagInputAdapters(config) : [],
     vectorKnowledgeBase,
     config.ragSeedKnowledgeEnabled,
+    (metric) => logs.recordRetrieval(metric),
   );
   const resolveRagAccessScopes = async (userId: string): Promise<string[]> => {
-    if (knowledgeMaps) return knowledgeMaps.accessScopesFor(userId);
-    if (prisma) {
-      const now = new Date();
-      const memberships = await prisma.knowledgeAudienceMembership.findMany({
-        where: {
-          accountId: userId,
-          validFrom: { lte: now },
-          OR: [{ validUntil: null }, { validUntil: { gt: now } }],
-        },
-        select: { accessScope: true },
-      });
-      if (memberships.length) return memberships.map((item) => item.accessScope);
-    }
-    return config.ragAllowedAccessScopes.length ? config.ragAllowedAccessScopes : ['all_users'];
+    if (knowledge && !config.authDisabled) return knowledge.accessScopesFor(userId);
+    return config.ragAllowedAccessScopes.includes('all_users') ? ['all_users'] : [];
   };
   const ragWorkflowRepository = prisma
     ? new PrismaRagWorkflowRepository(prisma)
@@ -138,6 +144,7 @@ export function createAppContainer() {
               throw new Error('The workflow actor is no longer active.');
             }
             const accessScopes = await resolveRagAccessScopes(actor.actorId);
+            if (!accessScopes.length) throw new Error('Workflow access is unavailable.');
             return {
               ...actor,
               actorRole: currentUser
@@ -145,7 +152,7 @@ export function createAppContainer() {
                   ? 'admin'
                   : 'user'
                 : actor.actorRole,
-              accessScopes: accessScopes.length ? accessScopes : ['all_users'],
+              accessScopes,
             };
           },
         },
@@ -157,6 +164,7 @@ export function createAppContainer() {
     repository: ragWorkflowRepository,
     runtime: ragWorkflowRuntime,
     resolveAccessScopes: resolveRagAccessScopes,
+    resolveIndexedSource: vectorKnowledgeBase?.resolveSource.bind(vectorKnowledgeBase),
   });
   const sourceLinks = new SourceLinkService(rag, resolveRagAccessScopes, knowledgeMaps);
   const chat = new ChatService(
@@ -167,6 +175,7 @@ export function createAppContainer() {
     knowledgeMaps,
     sourceLinks,
     resolveRagAccessScopes,
+    answerCache,
   );
   const onboardingRepository = prisma
     ? new PrismaOnboardingRepository(prisma)
@@ -182,10 +191,18 @@ export function createAppContainer() {
   };
 
   const services = {
-    ask: new AskService(rag, answers, logs),
+    ask: new AskService(
+      rag,
+      answers,
+      logs,
+      resolveRagAccessScopes,
+      sourceLinks,
+      answerCache,
+      sessions,
+    ),
     auth: new AuthService(config, authSessions, users, loginAudit),
     chat,
-    guide: new GuideService(sessions, knowledgeMaps),
+    guide: new GuideService(sessions, knowledgeMaps, sourceLinks),
     logs: new LogQueryService(logs),
     onboarding: new OnboardingService(
       onboardingRepository,
@@ -248,6 +265,15 @@ export function createAppContainer() {
     metrics,
     services,
     controllers,
+    // Next can reuse these controllers in a different route bundle. Keep their error
+    // constructors with them so the HTTP boundary never has to trust an error's name.
+    controllerErrors: {
+      AppError,
+      ZodError,
+      SessionNotFoundError,
+      KnowledgeMapNotFoundError,
+      KnowledgeMapValidationError,
+    },
   };
 }
 

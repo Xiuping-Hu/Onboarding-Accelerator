@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { Prisma } from '@/generated/prisma/client';
+import { Prisma } from '../../../generated/prisma/client';
 import type { PrismaDatabase } from '../../infrastructure/prisma/prismaTypes';
 
 export type StoredRagWorkflowStatus = 'running' | 'suspended' | 'failed' | 'completed';
@@ -68,6 +68,7 @@ export interface RagWorkflowRepository {
     sessionId: string,
     clientRequestId: string,
   ): Promise<RagWorkflowRunRecord | undefined>;
+  /** Returns the existing run if another start won the same client request. */
   create(run: RagWorkflowRunRecord): Promise<RagWorkflowRunRecord>;
   get(runId: string, ownerId: string, sessionId: string): Promise<RagWorkflowRunRecord | undefined>;
   update(runId: string, update: RagWorkflowRunUpdate): Promise<RagWorkflowRunRecord>;
@@ -84,17 +85,24 @@ export class InMemoryRagWorkflowRepository implements RagWorkflowRepository {
     sessionId: string,
     clientRequestId: string,
   ): Promise<RagWorkflowRunRecord | undefined> {
-    return clone(
-      [...this.runs.values()].find(
-        (run) =>
-          run.ownerId === ownerId &&
-          run.sessionId === sessionId &&
-          run.clientRequestId === clientRequestId,
-      ),
-    );
+    return this.findExisting(ownerId, sessionId, clientRequestId);
+  }
+
+  private findExisting(ownerId: string, sessionId: string, clientRequestId: string) {
+    for (const run of this.runs.values()) {
+      if (
+        run.ownerId === ownerId &&
+        run.sessionId === sessionId &&
+        run.clientRequestId === clientRequestId
+      ) {
+        return clone(run);
+      }
+    }
   }
 
   async create(run: RagWorkflowRunRecord): Promise<RagWorkflowRunRecord> {
+    const existing = this.findExisting(run.ownerId, run.sessionId, run.clientRequestId);
+    if (existing) return existing;
     this.runs.set(run.id, clone(run)!);
     return clone(run)!;
   }
@@ -114,6 +122,9 @@ export class InMemoryRagWorkflowRepository implements RagWorkflowRepository {
     const updated = {
       ...run,
       ...clone(update),
+      ...(update.status === 'completed'
+        ? { lastFailure: undefined, safeErrorCode: undefined }
+        : {}),
       updatedAt: new Date().toISOString(),
     };
     this.runs.set(runId, updated);
@@ -156,27 +167,38 @@ export class PrismaRagWorkflowRepository implements RagWorkflowRepository {
   async create(run: RagWorkflowRunRecord): Promise<RagWorkflowRunRecord> {
     return requireRun(
       toRun(
-        await this.db.ragWorkflowRun.create({
-          data: {
-            id: run.id,
-            workflowVersion: run.workflowVersion,
-            sessionId: run.sessionId,
-            ownerId: run.ownerId,
-            clientRequestId: run.clientRequestId,
-            status: run.status,
-            currentPartition: run.currentPartition,
-            planRevision: run.planRevision,
-            requestInput: toJson(run.requestInput),
-            refinement: optionalJson(run.refinement),
-            plan: optionalJson(run.plan),
-            result: optionalJson(run.result),
-            lastFailure: optionalJson(run.lastFailure),
-            safeErrorCode: run.safeErrorCode,
-            createdAt: new Date(run.createdAt),
-            updatedAt: new Date(run.updatedAt),
-            completedAt: run.completedAt ? new Date(run.completedAt) : undefined,
-          },
-        }),
+        await this.db.ragWorkflowRun
+          .create({
+            data: {
+              id: run.id,
+              workflowVersion: run.workflowVersion,
+              sessionId: run.sessionId,
+              ownerId: run.ownerId,
+              clientRequestId: run.clientRequestId,
+              status: run.status,
+              currentPartition: run.currentPartition,
+              planRevision: run.planRevision,
+              requestInput: toJson(run.requestInput),
+              refinement: optionalJson(run.refinement),
+              plan: optionalJson(run.plan),
+              result: optionalJson(run.result),
+              lastFailure: optionalJson(run.lastFailure),
+              safeErrorCode: run.safeErrorCode,
+              createdAt: new Date(run.createdAt),
+              updatedAt: new Date(run.updatedAt),
+              completedAt: run.completedAt ? new Date(run.completedAt) : undefined,
+            },
+          })
+          .catch(async (error: unknown) => {
+            if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+              const { ownerId, sessionId, clientRequestId } = run;
+              const winner = await this.db.ragWorkflowRun.findFirst({
+                where: { ownerId, sessionId, clientRequestId },
+              });
+              if (winner) return winner;
+            }
+            throw error;
+          }),
       ),
     );
   }
@@ -207,10 +229,9 @@ export class PrismaRagWorkflowRepository implements RagWorkflowRepository {
               : { refinement: optionalJson(update.refinement) }),
             ...(update.plan === undefined ? {} : { plan: optionalJson(update.plan) }),
             ...(update.result === undefined ? {} : { result: optionalJson(update.result) }),
-            ...(update.lastFailure === undefined
-              ? {}
-              : { lastFailure: optionalJson(update.lastFailure) }),
-            safeErrorCode: update.safeErrorCode,
+            lastFailure:
+              update.status === 'completed' ? Prisma.DbNull : optionalJson(update.lastFailure),
+            safeErrorCode: update.status === 'completed' ? null : update.safeErrorCode,
             completedAt: update.completedAt ? new Date(update.completedAt) : undefined,
             updatedAt: new Date(),
           },
