@@ -2,11 +2,18 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { tsImport } from 'tsx/esm/api';
+import { register } from 'tsx/esm/api';
 
 const tsconfig = fileURLToPath(new URL('./tsconfig.json', import.meta.url));
-const loadStudy = () =>
-  tsImport('./rag-passage-study.ts', { parentURL: import.meta.url, tsconfig });
+const unregister = register({ tsconfig });
+test.after(unregister);
+
+// Share one loader and module graph across all scoring and diagnostics tests.
+let study;
+function loadStudy() {
+  study ??= import('./rag-passage-study.ts');
+  return study;
+}
 
 function run(...args) {
   return spawnSync(
