@@ -2,6 +2,8 @@
 
 Next.js onboarding guidance workspace with server-side chat, guide generation, logging, and RAG services.
 
+For a personal demonstration, see the [Hobby setup and operating limits](docs/hobby.md) before deploying. It uses local retrieval and has a separate shared action budget.
+
 ## Workspaces
 
 - `apps/web`: Next.js App Router application that owns the UI and API route handlers.
@@ -61,7 +63,96 @@ unchanged.
 [Prisma migration adoption](docs/prisma-migration-adoption.md) before deploying to a database
 created with the former migration workflow.
 
+## Assistant integration and offline checks
+
+Run `npm test` from the repository root to generate Prisma types and exercise the web application,
+offline evaluation, [browser SDK](docs/assistant-sdk.md) and [browser extension](docs/browser-extension.md).
+The Prisma repository integration test uses an ephemeral PGlite instance with pgvector and the
+checked-in migrations when `TEST_DATABASE_URL` is unset. If you supply that variable, the test
+will insert and clean up fixtures in the specified, already migrated test database.
+The synthetic replay scripts always use local materials and never use that override.
+
+The [assistant integration guide](docs/assistant-runtime.md) explains how permissions, retrieval,
+[memory](docs/assistant-memory.md), [stream recovery](docs/chat-stream.md) and
+[bounded workflow recovery](docs/rag-workflow-recovery.md) fit together. The project skill
+[`$use-onboarding-sdk`](.agents/skills/use-onboarding-sdk/SKILL.md) covers browser SDK usage.
+For keyboard, screen size and access changes, see the [login](docs/login-accessibility.md)
+and [source preview](docs/source-popover.md) checks.
+
+The [standalone browser host](docs/assistant-sdk-adoption.md) demonstrates streaming and
+recovery with a local simulator. The [OpenUI renderer](integrations/openui/README.md)
+and [Slate draft editor](integrations/slate-draft/README.md) are optional examples.
+The main workspace keeps its existing renderer. See the [timing study](docs/chat-stream-timing.md)
+for the distinction between a progress event and a saved, cited answer.
+
+For the workspace, see [visual checks](docs/workspace-style-review.md),
+[status messages](docs/workspace-notices.md) and [task order](docs/roadmap-priorities.md).
+For source visibility and workflow access after a publication changes, see
+[knowledge maps](docs/graph-ingestion.md) and [saved workflow results](docs/rag-recovery-golden.md).
+
+### Retrieval and regression checks
+
+Run `npm --silent run rag:evaluate` to replay the [sample questions](scripts/fixtures/onboarding-retrieval.jsonl)
+through the built-in knowledge path in `RagService`. The command needs no database, credentials,
+web provider or hosted model. It emits a JSON array of case IDs, required passage IDs, ranked
+passage IDs and the seed inventory. The evaluation excludes generated answer text.
+
+From this directory, the first command checks seed retrieval alone. The second checks both
+retrieval paths, reference answers, extracted answers, memory, response safety, answer cache
+and evaluation tools together.
+It expects Node.js 24 and the adjacent integrated evaluation checkout.
+
+```powershell
+npm --silent run rag:evaluate | node ../AI-Evaluation-Platform-Integrated/scripts/evaluate-retrieval.mjs --check
+node ../AI-Evaluation-Platform-Integrated/scripts/verify-onboarding.mts --check
+```
+
+For custom examples, pipe JSONL directly into `node --import tsx scripts/rag-evaluate.ts --stdin`.
+This avoids PowerShell consuming the npm argument separator. Each record needs
+a unique `id`, an `input.question`, an `expectedOutput` and a comma-separated `metadata.expectedIds`
+string. Use the empty string for an unsupported question. All listed passages must appear in the
+top five. This command uses the five bundled passages even when the app has other sources enabled.
+
+Use `npm --silent run rag:evaluate:vector` to exercise the real storage and search code on
+synthetic materials. See [vector retrieval](docs/rag-vector-cache.md), [answer cache comparison](docs/rag-answer-cache-replay.md),
+[safety checks](docs/assistant-safety-evaluation.md) and [private log analysis](docs/rag-log-report.md)
+for individual commands and interpretation.
+
+Run these checks independently from this checkout. They use local fixtures. Elapsed times
+depend on the machine and are reported separately from correctness.
+
+| Command                                                             | What it measures                                                                                                       |
+| ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `npm --silent run rag:evaluate:answers -- --check`                  | [Reference answer and citation consistency](docs/answer-coverage.md)                                                   |
+| `npm --silent run rag:replay:answers -- --check`                    | [Actual AskService replies from retrieved body text](docs/answer-replay.md), using a local extractive provider         |
+| `npm --silent run rag:benchmark:retrieval -- --check`               | [Vector retrieval](docs/rag-vector-cache.md) with the cache disabled and warmed, including a fresh authorization check |
+| `npm --silent run rag:pressure:cache -- --check`                    | [Concurrent cache use](docs/rag-cache-pressure.md), identity separation, expiry, refresh and recovery                  |
+| `node --test scripts/ask-response-comparison.test.mjs`              | [SDK response time](docs/ask-response-comparison.md) across cold, warm and second-user requests                        |
+| `npm --silent run rag:study:headings -- --check`                    | [Heading comparisons](docs/rag-heading-study.md) across closely scored passages and paraphrases                        |
+| `npm --silent run rag:study:thresholds -- --check`                  | [Minimum vector score comparisons](docs/rag-threshold-study.md) on authorized snapshots                                |
+| `npm --silent run rag:study:passages -- --check`                    | [Exact passage recall and vector fallback](docs/rag-passage-study.md) for repeated headings and compound questions     |
+| `npm --silent run rag:study:holdout -- --check`                     | [Separate passage questions](docs/rag-passage-holdout.md) with per-rank gains, losses and retrieval work               |
+| `npm --silent run rag:evaluate:crawled -- --check`                  | [Collected synthetic guides](docs/crawled-golden.md) through publication, retrieval and citation checks                |
+| `npm run test:recovery-golden`                                      | [Workflow recovery and replay](docs/rag-recovery-golden.md) after source withdrawal or replacement                     |
+| `npm --silent run rag:study:passages -- --diagnose --check`         | [Misses per question and chunk](docs/rag-passage-study.md) including ranking stability                                 |
+| `npm --silent run rag:study:passages -- --stdin --diagnose --check` | [Ranked export diagnosis](docs/rag-passage-study.md) using authorized evidence supplied on standard input              |
+| `npm --silent run rag:study:matching -- --check`                    | [Answer cache decisions](docs/rag-cache-matching.md) including false reuse and missed matches                          |
+| `npm --silent run rag:study:intent -- --check`                      | [Intent routing](docs/intent-triage.md) in the workflow planner with ambiguity and refusal checks                      |
+| `npm --silent run rag:study:recovery`                               | [Retry budgets](docs/rag-workflow-recovery.md) compared with the same local cases                                      |
+| `node scripts/rag-memory-comparison.mjs --check`                    | [Structured memory comparison](docs/assistant-memory.md#comparing-revisions) against local Git revision `b7a400b`      |
+| `node --test scripts/agent-cache-comparison.test.mjs`               | [LRU and segmented LRU comparison](docs/agent-cache-selection.md) with bounded synthetic workloads                     |
+| `npm --silent run rag:evaluate:recovery`                            | [Workflow recovery comparison](docs/rag-workflow-recovery.md) against the local historical Git revision                |
+| `npm --silent run rag:compare -- --check`                           | [Per-case regression comparison](docs/rag-degradation-ratchet.md) of paired reports supplied on standard input         |
+
+For generated answers from an authorized evaluation, use the [candidate input format](docs/answer-coverage.md).
+Keep private material out of shared test reports.
+
 ## RAG ingestion
+
+For an approved export, use [ingestion provenance](docs/ingestion-provenance.md) to compare
+the source registry, publication reports, document versions and indexed chunks offline.
+The `npm --silent run rag:verify:ingestion --` command takes the four file arguments and
+profile described there. It never crawls or writes a source.
 
 Copy `config/rag-sources.example.json` to `config/rag-sources.json`, register only approved
 sources, then inspect the extraction result before writing embeddings:
@@ -90,21 +181,29 @@ publication. Failed or quarantined candidates never replace the current source v
 
 ### Vercel scheduled ingestion
 
-The repository and `apps/web` Vercel configurations invoke `GET /api/internal/rag/cron` daily at
-09:00 UTC, covering Hobby projects whose Vercel Root Directory is either the repository root or
-`apps/web`.
-Vercel reads only the configuration at the selected project root. The protected route dispatches
+Both Vercel configurations schedule `GET /api/internal/rag/cron` daily at 09:00 UTC.
+Only the [repository configuration](vercel.json) also schedules
+`GET /api/internal/static-roadmap/cron` daily at 10:00 UTC. Deployments using the
+[web configuration](apps/web/vercel.json) need a separate authorized trigger for roadmap work.
+Check the [deployment root and build command](docs/production-readiness.md#vercel-deployment-roots)
+before enabling refresh claims. See also the [acceptance checklist](docs/onboarding-acceptance.md).
+
+Vercel reads only the configuration at the selected project root. The protected RAG route dispatches
 due database schedules and processes at most one queued run per invocation. Add a random
-`CRON_SECRET` to the Vercel Production environment; Vercel supplies it as a bearer token on cron
+`CRON_SECRET` to the Vercel Production environment. Vercel supplies it as a bearer token on cron
 requests. Also configure the database, embedding, connector, and allowlist variables required by
 the registered sources.
 
-The Vercel production prebuild applies Prisma migrations and synchronizes the committed approved
-source registry against the production database before publishing the deployment. Operators can
-run the same idempotent preparation manually outside Vercel:
+The [repository build](package.json) runs the [production preparation script](scripts/deploy-production-migrations.mjs)
+when `VERCEL=1` and `VERCEL_ENV=production`. The [web package build](apps/web/package.json)
+only runs `next build`. If the build runs directly in `apps/web`, verify that the release pipeline
+prepares the database, generated client, approved source schedules and shared workspace package.
+For manual preparation, first check [legacy database adoption](docs/prisma-migration-adoption.md),
+then run the following from the repository root.
 
 ```powershell
 npm run db:migrate:deploy
+npm run prisma:generate
 npm run rag:schedules:sync -- --config config/rag-sources.json
 ```
 
@@ -113,10 +212,10 @@ run immediately. Later synchronizations preserve the pending recurring occurrenc
 expression or timezone changes.
 
 The source registry is configuration input and is not read by each cron request. Synchronize it
-again whenever a source or its schedule changes. Vercel Hobby projects support only daily cron
-jobs; change the provider heartbeat to a daily expression or use a paid plan. Sources that can run
-longer than the route's five-minute duration require a dedicated durable worker rather than inline
-Vercel execution.
+again whenever a source or its schedule changes. A source's own cron and timezone determine when
+it becomes due. With one daily heartbeat, due jobs may wait until the next invocation. Use a
+separately scheduled dispatcher and worker if the queue needs more frequent service, or a
+dedicated worker for acquisitions that exceed the route's five-minute budget.
 
 The example Wayfinder cron is illustrative. Operators must select the production day, time, and
 timezone deliberately rather than relying on the descriptive `refreshCadence` value.
@@ -160,7 +259,10 @@ keeps the existing 1,536-dimension pgvector schema and is intended only for inex
 development testing; use `openai` and reindex sources for production semantic retrieval.
 
 Each embedding provider/model writes to a separate `embedding_profile`, so profiles can coexist
-without mixing vector spaces. Reindex captured database snapshots into the active profile with:
+without mixing vector spaces. Snapshot reindexing is only for unregistered legacy sources.
+The command skips registered roots and independently registered children. Use versioned
+ingestion and the normal review and publication process for managed sources. Review the dry run
+before writing any local snapshots.
 
 ```powershell
 npm run rag:reindex-snapshots -- --dry-run --source wayfinder
@@ -234,10 +336,9 @@ endpoint is added.
 
 The first configured heartbeat can perform the full legacy audit, generate canonical v1, and apply
 one user-sync batch in the route's 300-second budget. Monitor its duration and use the CLI or a
-dedicated worker if it approaches that limit. The checked-in ten-minute Vercel schedule requires a
-plan with per-minute cron support; Vercel's
-[current cron limits](https://vercel.com/docs/cron-jobs/usage-and-pricing) limit Hobby schedules to
-once per day, so that schedule requires Pro or Enterprise.
+dedicated worker if it approaches that limit. The repository heartbeat runs once daily.
+The CLI worker's `--limit` bounds cycles in one invocation. Schedule further invocations externally
+when using the web root or when a daily cycle cannot keep up with the queue.
 
 For an existing database, deploy additive migration `0012_ingestion_driven_static_roadmap` after
 `0011_live_ai_onboarding_roadmap` before enabling this feature. Roll out in this order:
@@ -253,9 +354,9 @@ For an existing database, deploy additive migration `0012_ingestion_driven_stati
 5. Keep the kill switch available; rollback by pausing claims and serving the last applied good
    version rather than deleting versions or user history.
 
-Production Vercel builds apply pending committed Prisma migrations before compiling the application
-and fail closed if the database cannot be migrated. When migration history is absent, the build
-verifies the legacy schema before recording its baseline; it refuses partial or drifted schemas.
+The repository's Vercel production prebuild applies pending committed Prisma migrations before
+compilation and fails if the database cannot be migrated. When migration history is absent, the
+prebuild verifies the legacy schema before recording its baseline. It refuses partial or drifted schemas.
 
 ## Mastra RAG workflows
 

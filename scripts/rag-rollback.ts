@@ -1,7 +1,8 @@
 import { rollbackSourceVersion } from '../apps/web/src/server/ragIngestion/sourceVersionWriter';
 import { createRagRuntime } from './rag-runtime';
+import { prepareIngestionCommand } from './rag-registry-options';
 
-process.env.AUTH_DISABLED ??= 'true';
+prepareIngestionCommand();
 
 const args = process.argv.slice(2);
 const sourceId = argumentValue('--source');

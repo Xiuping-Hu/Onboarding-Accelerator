@@ -1,6 +1,6 @@
 import type { RoadmapUpdateNotice } from '@onboarding/shared';
-import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
+import { WorkspaceNotice } from './WorkspaceNotice';
 
 export function RoadmapUpdateNoticeBanner({
   error,
@@ -15,15 +15,15 @@ export function RoadmapUpdateNoticeBanner({
   onView: () => void;
   pending: boolean;
 }) {
+  const retained = formatCount(notice.retainedItemCount, 'task state');
+  const added = formatCount(notice.addedItemCount, 'task');
   return (
-    <Alert className="mb-5 grid gap-3 border-indigo-200 bg-indigo-50 text-slate-900" role="status">
-      <AlertDescription className="leading-relaxed">
-        Your roadmap now reflects the latest knowledge base. We kept{' '}
-        {formatCount(notice.retainedItemCount, 'task state')} and added{' '}
-        {formatCount(notice.addedItemCount, 'task')}.
-      </AlertDescription>
+    <WorkspaceNotice
+      kind="update"
+      message={`Your roadmap now reflects the latest knowledge base. We kept ${retained} and added ${added}.`}
+    >
       {error ? (
-        <p className="m-0 text-sm font-semibold text-red-700" role="alert">
+        <p className="m-0 text-sm font-semibold text-destructive" role="alert">
           {error}
         </p>
       ) : null}
@@ -35,7 +35,7 @@ export function RoadmapUpdateNoticeBanner({
           Dismiss
         </Button>
       </div>
-    </Alert>
+    </WorkspaceNotice>
   );
 }
 

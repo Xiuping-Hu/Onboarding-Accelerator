@@ -1,7 +1,40 @@
 import type { ChatMessage } from '@onboarding/shared';
 import type { ThreadMessageLike } from '@assistant-ui/react';
+import { matchAssistantComponents } from '../../../../../packages/assistant-sdk';
+import {
+  ASSISTANT_FAILURE_RESPONSE,
+  UNAVAILABLE_HISTORY_RESPONSE,
+} from '../../lib/assistantResponsePolicy';
 
-export function toAssistantMessage(message: ChatMessage): ThreadMessageLike {
+/** Apply the same display policy to the runtime and its custom Markdown preview. */
+export function toDisplayMessage(message: ChatMessage): ChatMessage {
+  const tags = matchAssistantComponents({ kind: 'chat', message });
+  if (message.role === 'assistant' && tags.includes('unavailable')) {
+    return {
+      id: message.id,
+      role: 'assistant',
+      createdAt: message.createdAt,
+      content:
+        message.content === ASSISTANT_FAILURE_RESPONSE
+          ? ASSISTANT_FAILURE_RESPONSE
+          : UNAVAILABLE_HISTORY_RESPONSE,
+      sources: [],
+      sourceLinkStatus: 'unavailable',
+    };
+  }
+  const hideReference = message.roadmapReferences && !tags.includes('roadmap-reference');
+  const hideFocus = message.focusStepIds?.length && !tags.includes('roadmap-focus');
+  if (hideReference || hideFocus) {
+    const visible = { ...message };
+    if (hideReference) delete visible.roadmapReferences;
+    if (hideFocus) delete visible.focusStepIds;
+    return visible;
+  }
+  return message;
+}
+
+export function toAssistantMessage(source: ChatMessage): ThreadMessageLike {
+  const message = toDisplayMessage(source);
   return {
     id: message.id,
     role: message.role,

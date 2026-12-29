@@ -1,0 +1,4 @@
+interface:
+  display_name: 'Onboarding Assistant SDK'
+  short_description: 'Integrate and verify onboarding questions and chat'
+  default_prompt: 'Use $use-onboarding-sdk to add a single authenticated onboarding question and verify it offline.'

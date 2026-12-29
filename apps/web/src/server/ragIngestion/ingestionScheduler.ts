@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { CronExpressionParser } from 'cron-parser';
 import { Prisma, type PrismaClient } from '@/generated/prisma/client';
+import { isHobbyProfile } from '../deploymentProfile';
 import { ensureKnowledgeSource } from './sourceVersionWriter';
 import type {
   IngestionRegistry,
@@ -105,7 +106,7 @@ export async function synchronizeSourceRegistry(
       if (initialRun.created) initialRunCount += 1;
       else {
         initialDuplicateCount += 1;
-        if (initialRun.status === 'failed') {
+        if (!isHobbyProfile() && initialRun.status === 'failed') {
           const retryRun = await requestIngestionRun(db, {
             sourceId: source.id,
             triggerType: 'scheduled',

@@ -1,15 +1,18 @@
 import type { OnboardingTaskStatus } from '@onboarding/shared';
+import type { Ref } from 'react';
 import { Badge } from '@/components/ui/badge';
 import type { WorkspaceTask } from '@/features/workspace/workspaceDashboardModel';
 import { cn } from '@/lib/utils';
 
 export function OnboardingTaskRow({
   compact = false,
+  inputRef,
   onTransitionTask,
   pending,
   task,
 }: {
   compact?: boolean;
+  inputRef?: Ref<HTMLInputElement>;
   onTransitionTask: (
     taskId: string,
     status: OnboardingTaskStatus,
@@ -20,10 +23,12 @@ export function OnboardingTaskRow({
 }) {
   const inputId = `onboarding-task-${task.taskInstanceId}`;
   const completed = task.status === 'completed' || task.status === 'waived';
+  const recommended = task.recommended && !pending;
   return (
     <li
       className={cn(
-        'flex items-start gap-3 rounded-lg border border-workspace-border bg-white',
+        'flex min-w-0 items-start gap-3 rounded-lg border border-workspace-border bg-workspace-card',
+        recommended && 'border-workspace-assistant',
         compact ? 'p-3' : 'p-4',
       )}
     >
@@ -34,18 +39,20 @@ export function OnboardingTaskRow({
       ) : (
         <input
           aria-describedby={`${inputId}-meta`}
-          className="mt-1 size-4 accent-workspace-assistant"
-          disabled={pending}
+          ref={inputRef}
+          checked={pending}
+          className="mt-1 size-4 shrink-0 accent-workspace-assistant"
+          disabled={pending || Boolean(task.lockedReason)}
           id={inputId}
           onChange={(event) => {
-            if (event.currentTarget.checked) {
+            if (!pending && !task.lockedReason && event.currentTarget.checked) {
               void onTransitionTask(task.taskInstanceId, 'completed', task.taskRevision);
             }
           }}
           type="checkbox"
         />
       )}
-      <div className="min-w-0 flex-1">
+      <div className="min-w-0 flex-1 [overflow-wrap:anywhere]">
         <label
           className="block font-semibold text-workspace-heading"
           htmlFor={completed ? undefined : inputId}
@@ -57,15 +64,27 @@ export function OnboardingTaskRow({
             {task.description}
           </p>
         ) : null}
-        <p className="mt-1 mb-0 text-xs text-workspace-muted" id={`${inputId}-meta`}>
-          {pending
-            ? 'Saving…'
-            : task.status === 'blocked'
-              ? 'Blocked'
-              : task.overdue
-                ? 'Overdue'
-                : formatDueDate(task.dueAt)}
-        </p>
+        <div
+          className="mt-1 grid grid-cols-1 gap-1 text-xs text-workspace-muted"
+          id={`${inputId}-meta`}
+        >
+          {recommended ? (
+            <span>
+              <strong className="text-workspace-assistant">Next up</strong> · First available task
+              in roadmap order
+            </span>
+          ) : null}
+          {task.lockedReason ? <span>{task.lockedReason}</span> : null}
+          <span>
+            {pending
+              ? 'Saving…'
+              : task.status === 'blocked'
+                ? 'Blocked'
+                : task.overdue
+                  ? 'Overdue'
+                  : formatDueDate(task.dueAt)}
+          </span>
+        </div>
       </div>
     </li>
   );

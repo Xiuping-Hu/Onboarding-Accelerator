@@ -11,6 +11,7 @@ export default tseslint.config(
     ignores: [
       '**/.next/**',
       '**/dist/**',
+      '**/.npm-local/**',
       '**/next-env.d.ts',
       'coverage/**',
       'node_modules/**',
@@ -18,6 +19,9 @@ export default tseslint.config(
     ],
   },
   js.configs.recommended,
+  // Next checks the configuration file for registration. Apply the rules
+  // only to web components, keeping the server and offline tools independent.
+  { plugins: { '@next/next': nextPlugin } },
   ...tseslint.configs.recommended,
   {
     files: ['**/*.{ts,tsx}'],
@@ -41,7 +45,6 @@ export default tseslint.config(
   {
     files: ['apps/web/src/{app,components}/**/*.{ts,tsx}'],
     plugins: {
-      '@next/next': nextPlugin,
       react,
       'react-hooks': reactHooks,
     },
@@ -155,6 +158,19 @@ export default tseslint.config(
     files: ['apps/web/src/server/**/*.ts', 'apps/web/src/app/**/route.ts', 'scripts/**/*.mjs'],
     languageOptions: {
       globals: globals.node,
+    },
+  },
+  {
+    files: ['integrations/slate-draft/test/editor.test.mjs'],
+    languageOptions: { globals: globals.browser },
+  },
+  {
+    files: ['integrations/slate-draft/test/sdk-contract.ts'],
+    languageOptions: {
+      parserOptions: {
+        projectService: false,
+        project: './integrations/slate-draft/tsconfig.sdk.json',
+      },
     },
   },
   prettier,

@@ -17,6 +17,13 @@ import type {
   TransitionOnboardingTaskResponse,
   WorkspaceOnboardingState,
 } from '@onboarding/shared';
+import {
+  ChatHttpError,
+  ChatStreamError,
+  sendAssistantChat,
+  type ChatOptions,
+} from '../../../../../packages/assistant-sdk';
+import { sessionPath } from '../../../../../packages/shared/src/sessionPath';
 
 export interface AccountSession {
   userId: string;
@@ -36,22 +43,24 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
     },
   });
 
-  if (!response.ok) {
-    const body = (await response.json().catch(() => undefined)) as
-      | { error?: string; details?: unknown }
-      | undefined;
-    throw new WorkspaceApiError(
-      body?.error ?? `Request to ${path} failed with status ${response.status}`,
-      response.status,
-      body?.details,
-    );
-  }
+  if (!response.ok) throw await workspaceError(response, path);
 
   if (response.status === 204) {
     return undefined as T;
   }
 
   return (await response.json()) as T;
+}
+
+async function workspaceError(response: Response, path: string): Promise<WorkspaceApiError> {
+  const body = (await response.json().catch(() => undefined)) as
+    | { error?: string; details?: unknown }
+    | undefined;
+  return new WorkspaceApiError(
+    body?.error ?? `Request to ${path} failed with status ${response.status}`,
+    response.status,
+    body?.details,
+  );
 }
 
 export class WorkspaceApiError extends Error {
@@ -96,17 +105,20 @@ export async function createSession(payload: CreateSessionRequest): Promise<Crea
 }
 
 export async function deleteSession(sessionId: string): Promise<void> {
-  await requestJson<void>(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' });
+  await requestJson<void>(sessionPath(sessionId), { method: 'DELETE' });
 }
 
 export async function getRootGuide(payload: GuideRequest): Promise<GuideResponse> {
   const response = await requestJson<GenerateGuideRootResponse>(
-    `/api/sessions/${encodeURIComponent(payload.sessionId)}/guide/root`,
+    `${sessionPath(payload.sessionId)}/guide/root`,
     {
       method: 'POST',
       body: JSON.stringify({ webSearchEnabled: payload.webSearchEnabled }),
     },
   );
+  if (response?.session?.id !== payload.sessionId) {
+    throw new Error('The guide does not match the requested session.');
+  }
   return {
     graph: toGuideGraph(response.session.guide, response.sources, response.session.id),
     focusStepId:
@@ -205,11 +217,20 @@ function toGuideStep(node: GuideNode, rootId: string): GuideStep {
   };
 }
 
-export async function sendChat(payload: ChatRequest): Promise<ChatResponse> {
-  return requestJson<ChatResponse>(`/api/sessions/${encodeURIComponent(payload.sessionId)}/chat`, {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  });
+export function isChatSessionUnavailable(error: unknown): boolean {
+  return (
+    (error instanceof WorkspaceApiError && [401, 403, 404].includes(error.status)) ||
+    (error instanceof ChatStreamError && error.sessionUnavailable)
+  );
+}
+
+export async function sendChat(payload: ChatRequest, options?: ChatOptions): Promise<ChatResponse> {
+  try {
+    return await sendAssistantChat(payload, options);
+  } catch (error) {
+    if (error instanceof ChatHttpError) throw await workspaceError(error.response, 'chat');
+    throw error;
+  }
 }
 
 export async function getOnboardingState(): Promise<WorkspaceOnboardingState> {

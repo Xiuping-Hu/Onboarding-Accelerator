@@ -8,7 +8,7 @@ const dom = new JSDOM('<!doctype html><html><body></body></html>', {
 });
 installDomGlobals(dom.window);
 
-const { cleanup, render, screen, within } = await import('@testing-library/react');
+const { act, cleanup, render, screen, within } = await import('@testing-library/react');
 const userEvent = (await import('@testing-library/user-event')).default;
 const { WorkspaceNavigation } = await import('./WorkspaceNavigation');
 
@@ -114,7 +114,7 @@ void test('exposes controlled collapse semantics and preserves toggle focus', as
   const collapseButton = screen.getByRole('button', { name: 'Collapse navigation' });
   assert.equal(collapseButton.getAttribute('aria-expanded'), 'true');
   assert.equal(collapseButton.getAttribute('aria-controls'), 'employee-workspace-navigation');
-  collapseButton.focus();
+  act(() => collapseButton.focus());
   await user.keyboard('{Enter}');
   assert.deepEqual(requestedStates, [true]);
   assert.equal(dom.window.document.activeElement, collapseButton);
@@ -130,6 +130,7 @@ void test('exposes controlled collapse semantics and preserves toggle focus', as
   );
 
   const expandButton = screen.getByRole('button', { name: 'Expand navigation' });
+  assert.ok(dom.window.document.activeElement === expandButton);
   assert.equal(expandButton.getAttribute('aria-expanded'), 'false');
   assert.equal(expandButton.textContent, '');
   await user.click(expandButton);

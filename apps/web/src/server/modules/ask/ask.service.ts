@@ -1,7 +1,8 @@
 import type { AskResponse } from '@onboarding/shared';
 import type { LogService } from '../../logService';
+import { DirectSourceLinkResolver, type SourceLinkResolver } from '../../sourceLinkService';
 import type { AnswerProvider } from '../../core/ports/answerProvider';
-import { normalizeAiPipelineError, type AiFailure } from '../../core/errors/aiFailure';
+import type { AiFailure } from '../../core/errors/aiFailure';
 import type { RagRetriever, RetrievalContext } from '../rag/rag.service';
 import {
   materializeFailedAnswer,
@@ -10,27 +11,46 @@ import {
   type MaterializedAssistantAnswer,
 } from '../assistant/assistantResponse';
 import type { AskBody } from './ask.dto';
+import { retrievalTiming, type GroundedAnswerCache } from '../assistant/answerCache';
+import { requireAssistantScopes } from '../assistant/assistantAccess';
+import {
+  assistantStageFailure,
+  bypassForAnswerContext,
+  retrievalTraceFailure,
+} from '../assistant/assistantWorkflow';
+import type { SessionRepository } from '../../sessionRepository';
+import { readAssistantMemory } from '../memory/assistantMemory';
 
 export class AskService {
   constructor(
     private readonly rag: RagRetriever,
     private readonly answers: AnswerProvider,
     private readonly logs: LogService,
+    private readonly resolveAccessScopes: (userId: string) => Promise<string[]> = async () => [
+      'all_users',
+    ],
+    private readonly sourceLinks: Pick<
+      SourceLinkResolver,
+      'resolveSources'
+    > = new DirectSourceLinkResolver(),
+    private readonly answerCache?: GroundedAnswerCache,
+    private readonly sessions?: Pick<SessionRepository, 'list'>,
   ) {}
 
   async ask(input: AskBody, userId: string, requestId?: string): Promise<AskResponse> {
     let retrieval: RetrievalContext;
+    let timing: ReturnType<typeof retrievalTiming>;
+    let allowedAccessScopes: string[];
     try {
+      allowedAccessScopes = requireAssistantScopes(await this.resolveAccessScopes(userId));
+      const start = performance.now();
       retrieval = await this.rag.retrieve(input.question, {
         webSearchEnabled: input.webSearchEnabled ?? false,
+        allowedAccessScopes,
       });
+      timing = retrievalTiming(start, retrieval.agent);
     } catch (error) {
-      const failure = normalizeAiPipelineError(error, {
-        errorName: 'AiRetrievalError',
-        stage: 'retrieval',
-        retryable: true,
-        sanitizedMessage: 'Authorized onboarding retrieval failed.',
-      }).failure;
+      const failure = assistantStageFailure('retrieval', error);
       await this.recordAiFailureSafely(failure, input, userId, requestId);
       return toAskResponse(materializeFailedAnswer(), []);
     }
@@ -45,18 +65,41 @@ export class AskService {
 
     let answer: MaterializedAssistantAnswer;
     try {
-      const providerAnswer = await this.answers.answer({
+      // A client-supplied conversation ID does not authorize a session read.
+      const memory =
+        this.sessions && this.answers.usesConversationHistory !== false
+          ? await readAssistantMemory(this.sessions, {
+              ownerId: userId,
+              currentMessage: input.question,
+            })
+          : undefined;
+      const request = {
         prompt: input.question,
         sources: retrieval.sources,
-      });
-      answer = materializeProviderAnswer(providerAnswer, input.question, retrieval.sources);
+        chatHistory: memory?.chatHistory,
+      };
+      const generate = async () =>
+        materializeProviderAnswer(
+          await this.answers.answer(request),
+          input.question,
+          retrieval.sources,
+        );
+      answer = this.answerCache
+        ? await this.answerCache.compose(
+            {
+              operation: 'ask',
+              retrieval: timing,
+              ownerId: userId,
+              accessScopes: allowedAccessScopes,
+              webSearchEnabled: input.webSearchEnabled,
+              partialFailure: bypassForAnswerContext(Boolean(partialRetrievalFailure), memory),
+            },
+            request,
+            generate,
+          )
+        : await generate();
     } catch (error) {
-      const failure = normalizeAiPipelineError(error, {
-        errorName: 'AiProviderRequestError',
-        stage: 'provider_request',
-        retryable: true,
-        sanitizedMessage: 'The assistant provider request failed.',
-      }).failure;
+      const failure = assistantStageFailure('provider_request', error);
       await this.recordAiFailureSafely(failure, input, userId, requestId);
       answer = materializeFailedAnswer();
     }
@@ -70,7 +113,27 @@ export class AskService {
       });
     }
 
-    return toAskResponse(answer, retrieval.sources);
+    const response = toAskResponse(answer, retrieval.sources);
+    if (!response.sources.length) return response;
+    // The provider may take long enough for an audience assignment or publication to change.
+    const links = await this.sourceLinks
+      .resolveSources(response.sources, userId)
+      .catch(() => ({ status: 'unavailable' as const, sources: [] }));
+    if (links.status === 'unavailable') {
+      await this.recordAiFailureSafely(
+        {
+          errorName: 'AiSourceResolutionError',
+          stage: 'source_resolution',
+          retryable: true,
+          sanitizedMessage: 'Assistant source links could not be resolved.',
+        },
+        input,
+        userId,
+        requestId,
+      );
+      return toAskResponse(materializeFailedAnswer(), []);
+    }
+    return { ...response, sources: links.sources };
   }
 
   private async recordAiFailureSafely(
@@ -118,16 +181,5 @@ function toAskResponse(
     sources: selectAnswerSources(retrievedSources, answer.citationSegments),
     citationSegments: answer.citationSegments,
     usage: answer.usage,
-  };
-}
-
-function retrievalTraceFailure(retrieval: RetrievalContext): AiFailure | undefined {
-  const failedSteps = retrieval.agent?.steps.filter((step) => step.status === 'failed') ?? [];
-  if (failedSteps.length === 0) return undefined;
-  return {
-    errorName: 'AiRetrievalError',
-    stage: 'retrieval',
-    retryable: true,
-    sanitizedMessage: `${failedSteps.length} authorized retrieval step(s) failed.`,
   };
 }

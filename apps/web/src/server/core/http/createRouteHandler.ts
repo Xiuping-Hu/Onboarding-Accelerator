@@ -7,6 +7,7 @@ import type { AppContainer, AppControllers } from '../../bootstrap/appContainer'
 import { getAppContainer } from '../../bootstrap/appContainer';
 import { KnowledgeMapNotFoundError, KnowledgeMapValidationError } from '../../knowledgeMapService';
 import { RateLimitError, checkRateLimit } from '../../rateLimit';
+import { reserveHobbyAction, type BudgetDecision } from '../../hobbyBudget';
 import { SessionNotFoundError } from '../../sessionRepository';
 import { AppError } from '../errors/appError';
 import type { Controller } from './controller';
@@ -15,6 +16,7 @@ import type { HttpResult } from './httpResult';
 export type RouteAccess = 'public' | 'optional' | 'authenticated';
 
 export interface RouteHandlerOptions {
+  expensive?: boolean;
   rateLimit?: boolean;
   logRequest?: boolean;
 }
@@ -42,6 +44,8 @@ export function createRouteHandler(
     const startedAt = Date.now();
     let user: AuthenticatedUser | undefined;
     let response: Response;
+    let budget: BudgetDecision | null = null;
+    let streaming = false;
     container.metrics.requestsTotal += 1;
 
     try {
@@ -66,21 +70,39 @@ export function createRouteHandler(
         });
       }
 
-      const result = await selectController(container.controllers)({
-        request,
-        params: routeContext ? await routeContext.params : {},
-        requestId,
-        user,
-      });
-      response = toResponse(result);
+      if (options.expensive && user) {
+        budget = await reserveHobbyAction(container.prisma, 'interactive');
+      }
+      if (budget && !budget.allowed) {
+        const unavailable = budget.state === 'unavailable';
+        response = jsonError(
+          unavailable
+            ? 'Usage check unavailable.'
+            : 'Demo budget reached. Existing sessions remain available.',
+          requestId,
+          unavailable ? 503 : 429,
+        );
+        response.headers.set('Retry-After', unavailable ? '60' : '3600');
+        response.headers.set('Cache-Control', 'no-store');
+      } else {
+        const result = await selectController(container.controllers)({
+          request,
+          params: routeContext ? await routeContext.params : {},
+          requestId,
+          user,
+        });
+        response = toResponse(result);
+        streaming = result.kind === 'stream';
+      }
     } catch (error) {
       response = await toErrorResponse(error, request, requestId, container, user?.id);
     }
 
     response.headers.set('x-request-id', requestId);
+    if (budget) response.headers.set('x-hobby-budget', budget.state);
     container.metrics.responsesTotal += 1;
     if (options.logRequest ?? true) {
-      await safelyRecord(() =>
+      const recording = safelyRecord(() =>
         container.logs.recordRequest({
           requestId,
           method: request.method,
@@ -90,6 +112,8 @@ export function createRouteHandler(
           userId: user?.id,
         }),
       );
+      // A slow log sink must not delay the first bytes of a live response.
+      if (!streaming) await recording;
     }
     return response;
   };
@@ -105,7 +129,20 @@ function assertSameOriginMutation(request: NextRequest): void {
   const origin = request.headers.get('origin');
   if (!origin) return;
   try {
-    if (new URL(origin).origin !== request.nextUrl.origin) {
+    const target = request.nextUrl;
+    const host = request.headers.get('host');
+    let expected = target.origin;
+    // NextURL normalizes 127.0.0.1 and [::1] to localhost. Browsers treat the
+    // three names as distinct origins, so keep the exact local host and port.
+    if (target.hostname === 'localhost' && host) {
+      const port = target.port ? ':' + target.port : '';
+      const local = ['localhost', '127.0.0.1', '[::1]'].find(
+        (name) => name + port === host.toLowerCase(),
+      );
+      if (!local) throw new AppError('FORBIDDEN', 'The request origin is invalid.');
+      expected = target.protocol + '//' + local + port;
+    }
+    if (new URL(origin).origin !== expected) {
       throw new AppError('FORBIDDEN', 'Cross-site mutations are not allowed.');
     }
   } catch (error) {
@@ -118,7 +155,7 @@ function toResponse(result: HttpResult): NextResponse {
   let response: NextResponse;
   if (result.kind === 'json') {
     response = NextResponse.json(result.body, { status: result.status, headers: result.headers });
-  } else if (result.kind === 'text') {
+  } else if (result.kind === 'text' || result.kind === 'stream') {
     response = new NextResponse(result.body, { status: result.status, headers: result.headers });
   } else if (result.kind === 'redirect') {
     response = new NextResponse(null, {
@@ -146,7 +183,8 @@ async function toErrorResponse(
     response.headers.set('Retry-After', String(error.retryAfterSeconds));
     return response;
   }
-  if (error instanceof ZodError) {
+  const shared = container.controllerErrors;
+  if (error instanceof ZodError || error instanceof shared.ZodError) {
     return NextResponse.json(
       {
         error: 'Invalid request',
@@ -156,7 +194,7 @@ async function toErrorResponse(
       { status: 400 },
     );
   }
-  if (error instanceof AppError) {
+  if (error instanceof AppError || error instanceof shared.AppError) {
     return NextResponse.json(
       {
         error: error.message,
@@ -168,10 +206,18 @@ async function toErrorResponse(
       { status: error.status },
     );
   }
-  if (error instanceof SessionNotFoundError || error instanceof KnowledgeMapNotFoundError) {
+  if (
+    error instanceof SessionNotFoundError ||
+    error instanceof shared.SessionNotFoundError ||
+    error instanceof KnowledgeMapNotFoundError ||
+    error instanceof shared.KnowledgeMapNotFoundError
+  ) {
     return jsonError(error.message, requestId, 404);
   }
-  if (error instanceof KnowledgeMapValidationError) {
+  if (
+    error instanceof KnowledgeMapValidationError ||
+    error instanceof shared.KnowledgeMapValidationError
+  ) {
     return jsonError(error.message, requestId, 400);
   }
 

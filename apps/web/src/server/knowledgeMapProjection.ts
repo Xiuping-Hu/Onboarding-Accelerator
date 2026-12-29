@@ -1,5 +1,14 @@
 import type { GuideGraphState, GuideNode, PublishedKnowledgeMap } from '@onboarding/shared';
 
+// A stored projection is a view of a publication, never a stand-alone local guide.
+// Older projections have a map identity but no separate list of projected IDs.
+export function projectedNodeIds(guide: GuideGraphState): Set<string> {
+  return new Set(
+    guide.projectedKnowledgeMapNodeIds ??
+      (guide.knowledgeMapId || guide.knowledgeMapVersionId ? Object.keys(guide.nodes) : []),
+  );
+}
+
 export function projectKnowledgeMapToGuide(map: PublishedKnowledgeMap): GuideGraphState {
   const parentByNode = new Map<string, string>();
   for (const edge of map.edges) {

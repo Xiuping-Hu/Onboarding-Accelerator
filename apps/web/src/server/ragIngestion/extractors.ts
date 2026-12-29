@@ -1,4 +1,5 @@
 import { ContentExtractorRegistry, createDefaultContentExtractors } from './contentExtractors';
+import { createIngestionBudget } from './ingestionBudget';
 import {
   ConnectorRegistry,
   createDefaultConnectors,
@@ -25,14 +26,22 @@ export async function acquireAndExtractSources(
   context: AcquisitionContext = { previousDocuments: [] },
   options: ConnectorRuntimeOptions = {},
 ): Promise<ExtractSourcesResult> {
-  const connectors = new ConnectorRegistry(createDefaultConnectors(credentials, options));
+  const budget = options.budget ?? createIngestionBudget();
+  const connectors = new ConnectorRegistry(
+    createDefaultConnectors(credentials, { ...options, budget }),
+  );
   const extractors = new ContentExtractorRegistry(createDefaultContentExtractors());
   const acquisition = await connectors.acquire(source, context);
   if (acquisition.status === 'unchanged') return { acquisition, documents: [] };
 
   const documents: IngestionDocument[] = [];
   for (const artifact of acquisition.artifacts) {
-    documents.push(...(await extractors.extract(artifact)));
+    budget?.checkTime();
+    const extracted = await extractors.extract(artifact);
+    for (const document of extracted) {
+      budget?.addText(Buffer.byteLength(document.text));
+      documents.push(document);
+    }
   }
   return { acquisition, documents };
 }

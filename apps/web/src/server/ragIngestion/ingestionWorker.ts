@@ -1,3 +1,4 @@
+import { isHobbyProfile } from '../deploymentProfile';
 import {
   claimNextIngestionRun,
   failClaimedIngestionRun,
@@ -46,6 +47,10 @@ export async function processNextIngestionRun(
 
   try {
     const source = await loadIngestionSource(runtime.database, run.sourceId);
+    // A queued request can outlive the trigger permission it was granted.
+    if (isHobbyProfile() && !source.allowedTriggers?.includes(run.triggerType)) {
+      throw new Error(`Source policy does not allow ${run.triggerType} ingestion.`);
+    }
     const report = await runtime.service.ingest(source, false, { runId: run.id });
     let safeErrorCode: string | undefined;
 
@@ -55,7 +60,7 @@ export async function processNextIngestionRun(
         select: { safeErrorCode: true },
       });
       safeErrorCode = failedRun?.safeErrorCode ?? undefined;
-      if (run.attempt < 3 && isTransientIngestionFailure(safeErrorCode)) {
+      if (!isHobbyProfile() && run.attempt < 3 && isTransientIngestionFailure(safeErrorCode)) {
         await requeueIngestionRun(runtime.database, run.id, safeErrorCode ?? 'transient_failure');
         return {
           processed: true,

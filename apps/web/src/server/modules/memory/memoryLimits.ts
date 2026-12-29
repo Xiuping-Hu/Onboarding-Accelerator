@@ -1,0 +1,6 @@
+export const MAX_PREFERENCE_MESSAGES = 4096;
+export const MAX_COMMAND_CHARS = 128;
+export const MAX_QUESTION_CHARS = 384;
+export const RECENT_MESSAGES = 8;
+export const QUESTION_LIFETIME = 86_400_000;
+export const PREFERENCE_LIFETIME = 90 * QUESTION_LIFETIME;

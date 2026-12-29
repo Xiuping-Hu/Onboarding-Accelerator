@@ -1,0 +1,14 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "types": [],
+    "paths": { "@onboarding/shared": ["../shared/src/index.ts"] },
+    "declaration": true,
+    "emitDeclarationOnly": true,
+    "noEmitOnError": true,
+    "rootDir": "..",
+    "outDir": "dist"
+  },
+  "include": ["index.ts", "sse.ts", "ask.ts"]
+}

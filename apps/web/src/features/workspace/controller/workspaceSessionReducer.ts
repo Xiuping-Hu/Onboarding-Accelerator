@@ -32,12 +32,27 @@ export type WorkspaceSessionAction =
   | { type: 'bootstrapped'; sessions: OnboardingSession[] }
   | { type: 'session-created'; session: OnboardingSession }
   | { type: 'session-selected'; sessionId: string }
-  | { type: 'session-updated'; session: OnboardingSession }
+  | {
+      type: 'session-updated';
+      session: OnboardingSession;
+      previousSession?: OnboardingSession;
+      messages?: ChatMessage[];
+    }
   | { type: 'delete-started'; sessionId: string }
   | { type: 'delete-failed'; sessionId: string; message: string }
   | { type: 'delete-finished'; sessionId: string }
-  | { type: 'message-appended'; sessionId: string; message: ChatMessage }
-  | { type: 'messages-replaced'; sessionId: string; messages: ChatMessage[] }
+  | {
+      type: 'message-appended';
+      sessionId: string;
+      message: ChatMessage;
+      previousSession?: OnboardingSession;
+    }
+  | {
+      type: 'messages-replaced';
+      sessionId: string;
+      messages: ChatMessage[];
+      previousSession?: OnboardingSession;
+    }
   | { type: 'run-started'; sessionId: string }
   | { type: 'run-finished'; sessionId: string };
 
@@ -45,6 +60,15 @@ export function workspaceSessionReducer(
   state: WorkspaceSessionState,
   action: WorkspaceSessionAction,
 ): WorkspaceSessionState {
+  // React may batch a chat response with a replacement of the same session ID.
+  // Use the immutable snapshot that started the request, including for same-revision redactions.
+  if (
+    'previousSession' in action &&
+    action.previousSession &&
+    !state.sessions.includes(action.previousSession)
+  ) {
+    return state;
+  }
   switch (action.type) {
     case 'bootstrapped': {
       const initialSessionId = action.sessions[0]?.id ?? null;
@@ -68,10 +92,16 @@ export function workspaceSessionReducer(
         ? { ...state, activeSessionId: action.sessionId }
         : state;
     case 'session-updated':
+      if (!state.sessions.some((item) => item.id === action.session.id)) return state;
       return {
         ...state,
         sessions: state.sessions.map((session) =>
           session.id === action.session.id ? action.session : session,
+        ),
+        messagesBySessionId: replaceSessionMessages(
+          state.messagesBySessionId,
+          action.session.id,
+          action.messages ?? action.session.chatHistory,
         ),
       };
     case 'delete-started':

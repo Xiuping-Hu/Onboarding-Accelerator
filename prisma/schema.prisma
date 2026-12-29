@@ -9,6 +9,16 @@ datasource db {
   provider = "postgresql"
 }
 
+/// One shared UTC calendar per installation. No users, prompts or request bodies.
+model HobbyUsage {
+  usageMonth   DateTime @id @map("usage_month") @db.Date
+  usageDay     DateTime @map("usage_day") @db.Date
+  dailyCount   Int      @map("daily_count")
+  monthlyCount Int      @map("monthly_count")
+
+  @@map("hobby_usage")
+}
+
 model OnboardingSession {
   id              String           @id @db.Uuid
   ownerId         String           @map("owner_id")

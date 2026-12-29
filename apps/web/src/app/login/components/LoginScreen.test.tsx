@@ -60,6 +60,21 @@ void test('renders the reference login copy in the expected landmark structure',
   assert.match(pageText, /Your organization’s data is protected\./);
 });
 
+void test('reserves the logo proportions and shares sign-in text and emphasis tokens', () => {
+  const document = renderDocument(<LoginScreen error={null} />);
+  const brand = requireElement(document, '[data-slot="login-brand"]');
+  assert.ok(brand.classList.contains('aspect-[339/119]'));
+  assert.ok(brand.classList.contains('max-w-full'));
+  assert.equal(requireElement(brand, 'img').getAttribute('alt'), '');
+  for (const heading of ['h1', 'h2', 'a[data-auth-variant="login"]']) {
+    assert.ok(requireElement(document, heading).classList.contains('text-login-heading'));
+  }
+  assert.equal(document.querySelectorAll('p.text-login-muted').length, 2);
+  assert.equal(document.querySelectorAll('.bg-login-icon.text-brand-accent').length, 2);
+  const link = requireElement(document, 'a[data-auth-variant="login"]');
+  assert.ok(link.classList.contains('focus-visible:ring-brand-accent'));
+});
+
 void test('marks the people and security SVGs as decorative', () => {
   const document = renderDocument(<LoginScreen error={null} />);
 

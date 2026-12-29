@@ -21,5 +21,5 @@ test('production preparation synchronizes the committed RAG source registry afte
     scheduleSyncIndex > prismaGenerateIndex,
     'source sync must run after Prisma client generation',
   );
-  assert.match(script, /'config\/rag-sources\.json'/);
+  assert.doesNotMatch(script, /config\/rag-sources/, 'registry selection belongs to the sync CLI');
 });

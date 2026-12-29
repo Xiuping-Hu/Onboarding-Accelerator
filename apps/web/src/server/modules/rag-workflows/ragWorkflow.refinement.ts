@@ -31,7 +31,8 @@ const terminology: Array<{ aliases: string[]; canonical: string; glossaryRef: st
   },
 ];
 
-const ambiguousPronounPattern = /\b(it|this|that|they|them|those|these)\b/i;
+// Uppercase IT is the department, not an unresolved reference.
+const ambiguousPronounPattern = /\b(?:it|It|[Tt](?:his|hat|hey|hem|hose|hese))\b/g;
 
 export function buildRefinementContext(
   session: OnboardingSession,
@@ -78,19 +79,16 @@ export function refineInput(
   const resolvedReferences: RefinedRequest['resolvedReferences'] = [];
   let canonicalRequest = combinedInput;
 
-  if (ambiguousPronounPattern.test(canonicalRequest) && entity) {
-    canonicalRequest = canonicalRequest.replace(
-      new RegExp(ambiguousPronounPattern.source, 'gi'),
-      (original) => {
-        resolvedReferences.push({
-          original,
-          replacement: entity.title,
-          evidenceRef: entity.evidenceRef,
-          confidence: context.referencedEntity ? 0.98 : 0.85,
-        });
-        return entity.title;
-      },
-    );
+  if (entity) {
+    canonicalRequest = canonicalRequest.replace(ambiguousPronounPattern, (original) => {
+      resolvedReferences.push({
+        original,
+        replacement: entity.title,
+        evidenceRef: entity.evidenceRef,
+        confidence: context.referencedEntity ? 0.98 : 0.85,
+      });
+      return entity.title;
+    });
   }
 
   const termMappings: RefinedRequest['termMappings'] = [];
@@ -111,11 +109,19 @@ export function refineInput(
     }
   }
 
+  const { intent, target } = classifyIntent(input.message);
+  const missingTarget =
+    target !== undefined &&
+    !hasTarget(target, !!entity) &&
+    !hasTarget(clarification ?? '', !!entity);
   const missingFields: string[] = [];
-  if (ambiguousPronounPattern.test(canonicalRequest) && !entity && !clarification) {
+  if (
+    missingTarget ||
+    (!entity && !clarification && canonicalRequest.match(ambiguousPronounPattern))
+  ) {
     missingFields.push('referenced_entity');
   }
-  if (significantTerms(canonicalRequest).length < 2 && !isGreeting(canonicalRequest)) {
+  if (countSignificantTerms(canonicalRequest, intent) < 2 && !isGreeting(canonicalRequest)) {
     missingFields.push('requested_outcome');
   }
 
@@ -123,7 +129,7 @@ export function refineInput(
     revision,
     originalInputHash: sha256(input.message),
     canonicalRequest: normalizeWhitespace(canonicalRequest),
-    intent: classifyIntent(canonicalRequest),
+    intent,
     resolvedReferences,
     termMappings,
     knownContextRefs: entity ? [entity.evidenceRef] : [],
@@ -144,26 +150,49 @@ export function clarificationQuestions(refined: RefinedRequest): string[] {
   return questions.length ? questions : ['What additional context should the workflow use?'];
 }
 
-function classifyIntent(value: string): RefinedRequest['intent'] {
-  const normalized = value.toLowerCase();
-  if (
-    /\b(update|create|change|send|run|execute|publish|delete|ingest|reindex)\b/.test(normalized)
-  ) {
-    return 'execute';
-  }
-  if (/\b(draft|write|compose|outline)\b/.test(normalized)) return 'draft';
-  if (/\b(find|show|where|navigate|open|locate)\b/.test(normalized)) return 'navigate';
-  return 'answer';
+function classifyIntent(value: string): { intent: RefinedRequest['intent']; target?: string } {
+  // Use the user's leading request. Titles, glossary substitutions and clarification
+  // text are evidence about the target, not instructions for another tool.
+  const leading = normalizeWhitespace(value);
+  const indirect = leading.match(
+    /^(?:would|do) you mind (?:finding(?! out\b)|locating|opening|showing(?! (?:me |us )?how\b))\b/i,
+  );
+  if (indirect) return { intent: 'navigate', target: leading.slice(indirect[0].length) };
+
+  const request = leading.replace(
+    /^(?:(?:can|could|would|will) you |please |kindly |i (?:want|need)(?: you)? to |use (?:it|this|that) to )+/i,
+    '',
+  );
+  if (/^(?:(?:show|tell|teach) (?:me |us )?)?how\b/i.test(request)) return { intent: 'answer' };
+  if (/^(?:find|show|where|navigate|open|locate|take me to)\b/i.test(request))
+    return { intent: 'navigate' };
+  if (/^(?:draft|write|compose|outline|create (?:a |an )?draft)\b/i.test(request))
+    return { intent: 'draft' };
+  const action = request.match(
+    /^(?:update|create|change|send|run|execute|publish|delete|ingest|reindex)\b/i,
+  );
+  if (action) return { intent: 'execute', target: request.slice(action[0].length) };
+  return { intent: 'answer' };
 }
 
-function significantTerms(value: string): string[] {
-  return value
-    .toLowerCase()
-    .split(/[^\p{L}\p{N}]+/u)
-    .filter((term) => term.length > 2 && !['the', 'this', 'that', 'what', 'how'].includes(term));
+// Politeness and timing alone cannot identify an object, even above the word minimum.
+function hasTarget(value: string, hasEntity: boolean): boolean {
+  const words = value.match(/[\p{L}\p{N}]+/gu) ?? [];
+  return words.some((word) => {
+    if (word.match(ambiguousPronounPattern)) return hasEntity;
+    return !/^(?:a|an|the|my|our|for|me|us|please|kindly|now|today|again|immediately)$/i.test(word);
+  });
 }
 
-function isGreeting(value: string): boolean {
+export function countSignificantTerms(value: string, intent: RefinedRequest['intent']): number {
+  return value.split(/[^\p{L}\p{N}]+/u).filter((term) => {
+    if (intent === 'navigate' && (term === 'IT' || term === 'HR')) return true;
+    const word = term.toLowerCase();
+    return word.length > 2 && !['the', 'this', 'that', 'what', 'how'].includes(word);
+  }).length;
+}
+
+export function isGreeting(value: string): boolean {
   return /^(?:hello|hi|hey|good (?:morning|afternoon|evening))[!.]?$/i.test(value.trim());
 }
 

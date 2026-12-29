@@ -6,6 +6,7 @@ import type {
   StartRagWorkflowRequest,
 } from '@onboarding/shared';
 import { z } from 'zod';
+import { assistantMessage } from '../assistant/assistantInput';
 
 export const RagWorkflowSessionParamsSchema = z
   .object({
@@ -19,7 +20,7 @@ export const RagWorkflowRunParamsSchema = RagWorkflowSessionParamsSchema.extend(
 
 export const StartRagWorkflowBodySchema = z
   .object({
-    message: z.string().trim().min(1).max(8_000),
+    message: assistantMessage(z.string().trim().min(1).max(8_000)),
     referencedNodeId: z.string().trim().min(1).optional(),
     webSearchEnabled: z.boolean().optional(),
     clientRequestId: z.string().trim().min(1).max(200),

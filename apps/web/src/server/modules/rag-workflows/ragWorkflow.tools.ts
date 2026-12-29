@@ -1,19 +1,18 @@
 import type { AnswerProvider } from '../../core/ports/answerProvider';
 import { ASSISTANT_FAILURE_RESPONSE } from '../../../lib/assistantResponsePolicy';
 import { normalizeAiPipelineError, type AiFailure } from '../../core/errors/aiFailure';
+import { AppError } from '../../core/errors/appError';
+import { KnowledgeMapNotFoundError } from '../../knowledgeMapService';
+import { isGreeting } from './ragWorkflow.refinement';
+import type { FailurePacket } from './ragWorkflow.contracts';
 import type { LogService } from '../../logService';
 import type { KnowledgeMapService } from '../knowledge-maps/knowledgeMap.application.service';
-import type { RagRetriever, RetrievalContext } from '../rag/rag.service';
+import type { RagRetriever, RagService, RetrievalContext } from '../rag/rag.service';
+import { isIndexedEvidenceId, matchesIndexedEvidence } from './ragWorkflow.evidence';
 import { materializeProviderAnswer, selectAnswerSources } from '../assistant/assistantResponse';
 import { z } from 'zod';
 
-export type WorkflowFailureClass =
-  | 'transient'
-  | 'plan_defect'
-  | 'verification'
-  | 'context_gap'
-  | 'authorization'
-  | 'unexpected';
+export type WorkflowFailureClass = FailurePacket['failureClass'];
 
 export interface AuthorizedToolContext {
   runId: string;
@@ -26,6 +25,9 @@ export interface AuthorizedToolContext {
   webSearchEnabled: boolean;
   idempotencyKey: string;
   approved: boolean;
+  retrieve?: (query: string) => Promise<RetrievalContext>;
+  refreshScopes?: () => Promise<string[]>;
+  requireEvidence?: boolean;
 }
 
 export interface ToolVerification {
@@ -47,6 +49,7 @@ export interface WorkflowToolDefinition<TInput = unknown, TOutput = unknown> {
 
 export interface ToolExecutionResult {
   toolId: string;
+  unsupported?: true;
   output: unknown;
   summary: string;
   evidenceRefs: string[];
@@ -101,9 +104,12 @@ export class WorkflowToolRegistry {
       );
     }
 
-    const parsedInput = definition.inputSchema.parse(input);
+    const parsedInput = definition.inputSchema.safeParse(input);
+    if (!parsedInput.success) {
+      throw new WorkflowToolError('permanent', 'invalid_tool_input', ASSISTANT_FAILURE_RESPONSE);
+    }
     const output = await withTimeout(
-      definition.execute(parsedInput, context),
+      definition.execute(parsedInput.data, context),
       definition.timeoutMs,
       toolId,
     );
@@ -122,6 +128,12 @@ export class WorkflowToolRegistry {
     return {
       toolId,
       output: parsedOutput,
+      ...(parsedOutput &&
+      typeof parsedOutput === 'object' &&
+      'unsupported' in parsedOutput &&
+      parsedOutput.unsupported === true
+        ? { unsupported: true }
+        : {}),
       summary: toolOutputSummary(parsedOutput),
       evidenceRefs: evidenceRefs(parsedOutput),
     };
@@ -141,10 +153,46 @@ export class WorkflowToolError extends Error {
 }
 
 interface ToolRegistryDependencies {
-  rag: RagRetriever;
+  rag: RagRetriever & Partial<Pick<RagService, 'resolveSource'>>;
   answers: AnswerProvider;
   logs: LogService;
-  knowledgeMaps?: KnowledgeMapService;
+  knowledgeMaps?: Pick<KnowledgeMapService, 'getPublished' | 'search'>;
+}
+
+// The provider sees every passage, including ones it might not cite. Do not
+// release an answer derived from a withdrawn document or a previous version.
+async function checkIndexedEvidence(
+  rag: ToolRegistryDependencies['rag'],
+  sources: RetrievalContext['sources'],
+  context: AuthorizedToolContext,
+): Promise<void> {
+  const indexed = sources.filter((source) => isIndexedEvidenceId(source.id));
+  if (!indexed.length) return;
+  try {
+    const scopes = context.refreshScopes ? await context.refreshScopes() : context.accessScopes;
+    if (rag.resolveSource && context.accessScopes.every((scope) => scopes.includes(scope))) {
+      const resolve = rag.resolveSource.bind(rag);
+      const checks = await Promise.all(
+        indexed.map(async (source) => {
+          const current = await resolve(source.id, {
+            allowedAccessScopes: context.accessScopes,
+            webSearchEnabled: false,
+          });
+          return (
+            current !== null &&
+            matchesIndexedEvidence(source.id, current, context.accessScopes) &&
+            current.title === source.title &&
+            current.excerpt === source.excerpt &&
+            current.uri === source.uri
+          );
+        }),
+      );
+      if (checks.every(Boolean)) return;
+    }
+  } catch {
+    // A failed lookup cannot extend the original publication's authority.
+  }
+  throw new WorkflowToolError('authorization', 'evidence_unavailable', ASSISTANT_FAILURE_RESPONSE);
 }
 
 const queryInputSchema = z
@@ -155,6 +203,7 @@ const queryInputSchema = z
   .strict();
 
 const groundedAnswerOutputSchema = z.object({
+  unsupported: z.literal(true).optional(),
   summary: z.string().min(1),
   evidenceRefs: z.array(z.string()),
 });
@@ -180,53 +229,43 @@ export function createWorkflowToolRegistry(
     idempotency: 'not_applicable',
     timeoutMs: 30_000,
     execute: async ({ query }, context) => {
-      let retrieval;
-      try {
-        retrieval = await dependencies.rag.retrieve(query, {
-          webSearchEnabled: context.webSearchEnabled,
-          allowedAccessScopes: context.accessScopes,
-        });
-      } catch (error) {
-        const failure = normalizeAiPipelineError(error, {
-          errorName: 'AiRetrievalError',
-          stage: 'retrieval',
-          retryable: true,
-          sanitizedMessage: 'Authorized onboarding retrieval failed.',
-        }).failure;
-        throw assistantUnavailableError(failure);
+      const retrieval = isGreeting(query)
+        ? undefined
+        : await (context.retrieve?.(query) ??
+            retrieveWorkflowEvidence(dependencies.rag, query, context));
+      const sources = retrieval?.sources ?? [];
+      if (context.requireEvidence && !sources.length) {
+        throw new WorkflowToolError('context_gap', 'missing_evidence', ASSISTANT_FAILURE_RESPONSE);
+      }
+      const partialRetrievalFailure = retrieval && retrievalTraceFailure(retrieval);
+      if (partialRetrievalFailure && context.attempt === 0) {
+        await recordAiFailureSafely(dependencies.logs, partialRetrievalFailure, context);
       }
 
-      const partialRetrievalFailure = retrievalTraceFailure(retrieval);
-      if (partialRetrievalFailure) {
-        if (!retrieval.sources.length) throw assistantUnavailableError(partialRetrievalFailure);
-        if (context.attempt === 0) {
-          await recordAiFailureSafely(dependencies.logs, partialRetrievalFailure, context);
-        }
-      }
-
+      await checkIndexedEvidence(dependencies.rag, sources, context);
       try {
         const providerAnswer = await dependencies.answers.answer({
           prompt: query,
-          sources: retrieval.sources,
+          sources,
         });
-        const answer = materializeProviderAnswer(providerAnswer, query, retrieval.sources);
+        await checkIndexedEvidence(dependencies.rag, sources, context);
+        const answer = materializeProviderAnswer(providerAnswer, query, sources);
         if (answer.kind === 'unsupported') {
-          return { summary: answer.content, evidenceRefs: [] };
+          return { summary: answer.content, evidenceRefs: [], unsupported: true };
         }
         return {
           summary: answer.content,
-          evidenceRefs: selectAnswerSources(retrieval.sources, answer.citationSegments).map(
+          evidenceRefs: selectAnswerSources(sources, answer.citationSegments).map(
             (source) => source.id,
           ),
         };
       } catch (error) {
-        const failure = normalizeAiPipelineError(error, {
+        throw workflowAiError(error, {
           errorName: 'AiProviderRequestError',
           stage: 'provider_request',
           retryable: true,
           sanitizedMessage: 'The assistant provider request failed.',
-        }).failure;
-        throw assistantUnavailableError(failure);
+        });
       }
     },
     verify: async (output) => ({
@@ -254,7 +293,18 @@ export function createWorkflowToolRegistry(
           'The knowledge map is not configured.',
         );
       }
-      const map = await dependencies.knowledgeMaps.getPublished(context.accessScopes);
+      const map = await dependencies.knowledgeMaps
+        .getPublished(context.accessScopes)
+        .catch((error: unknown) => {
+          if (error instanceof KnowledgeMapNotFoundError) {
+            throw new WorkflowToolError(
+              'plan_defect',
+              'knowledge_map_unavailable',
+              ASSISTANT_FAILURE_RESPONSE,
+            );
+          }
+          throw error;
+        });
       const nodes = await dependencies.knowledgeMaps.search(
         map.versionId,
         query,
@@ -285,7 +335,72 @@ export function createWorkflowToolRegistry(
   return new WorkflowToolRegistry([groundedAnswer, knowledgeMapSearch]);
 }
 
+export async function retrieveWorkflowEvidence(
+  rag: RagRetriever,
+  query: string,
+  context: Pick<AuthorizedToolContext, 'accessScopes' | 'webSearchEnabled'>,
+): Promise<RetrievalContext> {
+  try {
+    const retrieval = await rag.retrieve(query, {
+      webSearchEnabled: context.webSearchEnabled,
+      allowedAccessScopes: context.accessScopes,
+    });
+    const failure = retrievalTraceFailure(retrieval);
+    if (failure && !retrieval.sources.length) throw assistantUnavailableError(failure);
+    return retrieval;
+  } catch (error) {
+    throw workflowAiError(error, {
+      errorName: 'AiRetrievalError',
+      stage: 'retrieval',
+      retryable: true,
+      sanitizedMessage: 'Authorized onboarding retrieval failed.',
+    });
+  }
+}
+
+export function policyError(error: unknown): WorkflowToolError | undefined {
+  if (
+    error instanceof WorkflowToolError &&
+    error.failureClass === 'transient' &&
+    error.aiFailure?.retryable === false
+  ) {
+    return assistantUnavailableError(error.aiFailure);
+  }
+  if (error instanceof WorkflowToolError) return error;
+  const status = error && typeof error === 'object' && 'status' in error ? error.status : undefined;
+  if (status === 401 || status === 403) {
+    return new WorkflowToolError('authorization', 'access_denied', ASSISTANT_FAILURE_RESPONSE);
+  }
+  if (
+    (typeof status === 'number' &&
+      status >= 400 &&
+      status < 500 &&
+      status !== 408 &&
+      status !== 429) ||
+    error instanceof z.ZodError ||
+    (error instanceof AppError && error.code !== 'RATE_LIMITED')
+  ) {
+    return new WorkflowToolError('permanent', 'request_rejected', ASSISTANT_FAILURE_RESPONSE);
+  }
+  return undefined;
+}
+
+function workflowAiError(error: unknown, fallback: AiFailure): WorkflowToolError {
+  return (
+    policyError(error) ??
+    assistantUnavailableError(normalizeAiPipelineError(error, fallback).failure)
+  );
+}
+
 function assistantUnavailableError(failure: AiFailure): WorkflowToolError {
+  if (failure.retryable !== true || failure.stage === 'provider_configuration') {
+    return new WorkflowToolError(
+      'permanent',
+      'assistant_request_rejected',
+      ASSISTANT_FAILURE_RESPONSE,
+      failure,
+    );
+  }
   return new WorkflowToolError(
     'transient',
     'assistant_temporarily_unavailable',
@@ -305,10 +420,10 @@ function retrievalTraceFailure(retrieval: RetrievalContext): AiFailure | undefin
   };
 }
 
-async function recordAiFailureSafely(
+export async function recordAiFailureSafely(
   logs: LogService,
   failure: AiFailure,
-  context: AuthorizedToolContext,
+  context: Pick<AuthorizedToolContext, 'actorId' | 'requestId' | 'sessionId'>,
 ): Promise<void> {
   try {
     await logs.recordAiFailure({

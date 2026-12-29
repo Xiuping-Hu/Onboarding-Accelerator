@@ -390,7 +390,7 @@ export class OnboardingService {
       if (replay.commandType !== 'cancel_plan') {
         throw AppError.conflict('Idempotency key was already used for another command.');
       }
-      return { status: 'empty', reason: 'no-active-plan' };
+      return this.get(sessionId, actor.id);
     }
     const impact = await this.cancellationImpact(sessionId, actor);
     if (
@@ -402,6 +402,7 @@ export class OnboardingService {
     const result = await this.repository.cancelPlan({
       ownerId: actor.id,
       sessionId,
+      planId: impact.planId,
       expectedPlanRevision: input.expectedPlanRevision,
       idempotencyKey: input.idempotencyKey,
       reason: input.reason,
@@ -428,14 +429,7 @@ export class OnboardingService {
     input: LegacyTransitionOnboardingTaskRequest,
     actor: AuthenticatedUser,
   ): Promise<LegacyOnboardingMutationResponse> {
-    const aggregate = await this.requireActive(sessionId, actor.id);
-    const task = aggregate.tasks.find((candidate) => candidate.id === taskId);
-    if (!task) throw AppError.notFound('Onboarding task not found.');
-    if (task.status !== input.status && !canTransition(task.status, input.status, actor.role)) {
-      throw AppError.conflict(`Task cannot transition from ${task.status} to ${input.status}.`);
-    }
-    assertDependenciesSatisfied(aggregate, task.definitionId, input.status);
-
+    await this.sessions.get(sessionId, actor.id);
     const result = await this.repository.transitionTask({
       ownerId: actor.id,
       sessionId,
@@ -446,6 +440,12 @@ export class OnboardingService {
       source: input.source,
       actorId: actor.id,
       changedAt: new Date().toISOString(),
+      assertAllowed(current, task) {
+        if (!canTransition(task.status, input.status, actor.role)) {
+          throw AppError.conflict(`Task cannot transition from ${task.status} to ${input.status}.`);
+        }
+        assertDependenciesSatisfied(current, task.definitionId, input.status);
+      },
     });
     if (result.kind === 'not_found') throw AppError.notFound('Onboarding task not found.');
     if (result.kind === 'no_change')
@@ -484,6 +484,12 @@ export class OnboardingService {
     const creation = createPlanInput(sessionId, input, actor.id, changeSource, sourceReferences);
     try {
       const result = await this.repository.createPlan(creation);
+      if (result.aggregate.plan.status !== 'active') {
+        return {
+          state: await this.get(sessionId, actor.id),
+          idempotentReplay: result.idempotentReplay,
+        };
+      }
       emitRoadmapEvent('roadmap.plan.created', {
         planId: result.aggregate.plan.id,
         source: changeSource,

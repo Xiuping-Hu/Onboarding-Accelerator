@@ -1,5 +1,7 @@
 # Production Readiness
 
+See [Hobby operation](hobby.md) for the optional, restricted personal demonstration. Its lower resource use and local excerpts do not establish full production acceptance.
+
 ## Current Stack
 
 The product now runs as a single Next.js App Router application in `apps/web`.
@@ -38,12 +40,13 @@ Shared contracts live in `packages/shared/src/index.ts`.
   they return authenticated `410 Gone` without side effects; they are not generation backdoors.
 - `POST /api/sessions/:sessionId/guide/root` reads the current authorized published roadmap from Postgres and returns `GenerateGuideRootResponse` without generating session-specific topology.
 - `POST /api/ask` accepts `AskRequest` and returns `AskResponse`.
-- `GET /api/internal/rag/cron` is a `CRON_SECRET`-protected Vercel heartbeat that dispatches due
-  source schedules and processes one queued ingestion run.
+- `GET /api/internal/rag/cron` dispatches due source schedules and processes at most one queued run.
+- `GET /api/internal/static-roadmap/cron` runs the optional bootstrap, then one refresh cycle and
+  a bounded user-sync batch. Both cron routes require a bearer token matching `CRON_SECRET`.
 - `GET /api/logs/summary` returns `LogSummaryResponse`.
 - `GET /api/logs/recent?limit=10` returns `LogEventsResponse`.
 
-Protected API routes require the auth session cookie; the Microsoft start/callback routes are public
+User-authenticated API routes require the auth session cookie. The Microsoft start/callback routes are public
 so the OIDC redirect can create that cookie after a verified sign-in. Authenticated mutations reject
 cross-site browser requests using Origin and Fetch Metadata checks. `/health`, `/ready`, and
 `/metrics` are public operational endpoints. Session APIs scope chat/guide state; the sessionless
@@ -75,12 +78,13 @@ Set these before running with `NODE_ENV=production`:
   Postgres map/session persistence as a configuration failure.
 - scheduled RAG ingestion on Vercel: set a random `CRON_SECRET`, deploy the provider heartbeat from
   `vercel.json`, and synchronize the approved source registry against the production database. The
-  cron route dispatches due schedules and processes one queued run within a five-minute function
+  cron route dispatches due schedules and processes at most one queued run within a five-minute function
   budget.
 - ingestion-driven static roadmap: deploy migration `0012_ingestion_driven_static_roadmap`, set
   `STATIC_ROADMAP_ENABLED=true`, and set `STATIC_ROADMAP_AUTHORITATIVE_SOURCE_ID` to the registry's
   one enabled `all_users` source marked `roadmapAuthoritative`. `DATABASE_URL`, vector retrieval, and
-  the configured generation provider must be available. Workload controls are
+  the configured generation provider must be available. Verify the [deployment root and worker
+  trigger](#vercel-deployment-roots) before enabling refresh claims. Workload controls are
   `STATIC_ROADMAP_RETRIEVAL_LIMIT_PER_QUERY`, `STATIC_ROADMAP_USER_SYNC_BATCH_SIZE`,
   `STATIC_ROADMAP_MAX_REFRESH_ATTEMPTS`, `STATIC_ROADMAP_MAX_USER_SYNC_ATTEMPTS`,
   `STATIC_ROADMAP_LEASE_MS`, and `STATIC_ROADMAP_RETRY_BASE_MS`. Treat
@@ -120,6 +124,37 @@ configure the Entra app credentials, and register
 Existing databases created with the legacy SQL migration workflow must be baselined before the
 first Prisma deployment. Follow [Prisma migration adoption](prisma-migration-adoption.md); do not
 run deploy first against such a database.
+
+### Vercel deployment roots
+
+Confirm both the project's Root Directory and its effective Build Command. The selected
+configuration supplies these daily triggers. A dash means that the configuration has no
+scheduled invocation for that route.
+
+| Root Directory                        | RAG ingestion | Static roadmap |
+| ------------------------------------- | ------------- | -------------- |
+| [Repository root](../vercel.json)     | 09:00 UTC     | 10:00 UTC      |
+| [`apps/web`](../apps/web/vercel.json) | 09:00 UTC     | —              |
+
+The [root package](../package.json) runs a [prebuild step](../scripts/deploy-production-migrations.mjs)
+under `VERCEL=1` and `VERCEL_ENV=production`. It requires `DATABASE_URL`, checks legacy adoption,
+deploys migrations, generates Prisma Client and synchronizes the approved source registry.
+The root build also prepares the shared package before building the web application.
+The [web package](../apps/web/package.json) runs only `next build`. When invoking it directly,
+verify those prerequisites separately in the release pipeline, including access to the workspace
+dependencies. A scheduled request cannot perform that preparation.
+
+Both routes have a 300-second budget. Missing cron configuration returns 503 and an invalid bearer
+token returns 401. The roadmap route also returns 503 when generation is disabled or its worker is
+unavailable. With the web root, arrange a separate authorized trigger before enabling roadmap
+refresh. Either invoke the protected roadmap GET or run the [operator commands](#static-roadmap-operations)
+from the repository root. The CLI path needs a separate bootstrap and repeated worker invocations
+to drain refreshes and user syncs. The RAG heartbeat alone cannot drain those queues.
+
+From the repository root, run `node --test scripts/deployment-roots.test.mjs` to check both
+manifests, this table, GET controller selection, bearer checks and the production build sequence
+using synthetic inputs and simulated worker and migration calls. This offline check cannot verify
+the selected hosted root, production secrets, published source version or scheduler execution.
 
 ## Static Roadmap Operations
 
@@ -168,14 +203,11 @@ ID's job reports `failed` or `cancelled`, diagnose the outcome and rotate to a n
 replaying the old ID is intentionally a duplicate and does not revive the terminal job. This
 mechanism does not add a public bootstrap endpoint.
 
-Budget the first configured heartbeat for all three sequential phases: the full legacy audit and
-bootstrap enqueue, canonical generation/publication, and one bounded user-sync batch. The route sets
-`maxDuration = 300`; monitor actual function duration and fall back to the CLI commands or a
-dedicated worker if execution approaches that ceiling. Vercel applies Function duration limits to
-cron invocations ([cron management](https://vercel.com/docs/cron-jobs/manage-cron-jobs)). The
-checked-in `*/10 * * * *` schedule also requires Pro or Enterprise: Vercel's
-[current cron limits](https://vercel.com/docs/cron-jobs/usage-and-pricing) restrict Hobby projects to
-one invocation per day and reject more frequent schedules at deployment.
+Budget the first configured heartbeat for the full legacy audit and bootstrap enqueue, canonical
+generation and publication, and one bounded user-sync batch. Monitor duration and use the CLI
+commands or a dedicated worker if execution approaches the 300-second ceiling. The repository
+heartbeat runs daily at 10:00 UTC. The CLI worker's `--limit` bounds consecutive cycles within
+one invocation. A scheduler must start each subsequent invocation.
 
 Bootstrap audits and fingerprints the legacy journey-version, plan, task, event, revision, and
 proposal records before it can enqueue canonical v1. Duplicate active plans or stable keys,

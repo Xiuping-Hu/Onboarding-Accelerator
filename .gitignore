@@ -14,3 +14,4 @@ data/
 *.tsbuildinfo
 apps/web/src/generated/prisma/
 .vercel/
+.codex-logs/

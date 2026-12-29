@@ -1,7 +1,8 @@
 'use client';
 
 import { useRouter } from 'next/navigation';
-import { useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
+import { mergeSources } from '../workspaceThreadModel';
 import { useWorkspaceChat } from './useWorkspaceChat';
 import { useWorkspaceGuide } from './useWorkspaceGuide';
 import { useWorkspaceNavigationState } from './useWorkspaceNavigationState';
@@ -25,10 +26,9 @@ export function useWorkspaceController({
   });
   const chat = useWorkspaceChat({
     clearApiError: sessions.clearApiError,
-    clearReference: guide.clearReference,
+    clearReference: guide.clearChatContext,
     dispatch: sessions.dispatch,
     focusFromChat: guide.focusFromChat,
-    mergeChatSources: guide.mergeChatSources,
     referencedStep: guide.referencedStep,
     state: sessions.state,
   });
@@ -44,6 +44,15 @@ export function useWorkspaceController({
   const activeMessages = activeSessionId
     ? (sessions.state.messagesBySessionId[activeSessionId] ?? [])
     : [];
+  // A second, append-only source cache would retain citations after chat access is revoked.
+  const sources = useMemo(
+    () =>
+      mergeSources(
+        guide.graph?.sources ?? [],
+        activeMessages.flatMap((message) => message.sources ?? []),
+      ),
+    [guide.graph, activeMessages],
+  );
   const isRunning = activeSessionId
     ? sessions.state.runningSessionIds.includes(activeSessionId)
     : false;
@@ -107,7 +116,7 @@ export function useWorkspaceController({
         }
       },
       onTransitionTask: onboarding.transitionTask,
-      sources: guide.sources,
+      sources,
     },
     navigation,
     assistant: {

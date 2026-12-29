@@ -12,6 +12,8 @@ export class SessionService {
 
   async list(ownerId: string): Promise<SessionSummary[]> {
     const sessions = await this.sessions.list(ownerId);
+    if (this.sourceLinks.hydrateSessions)
+      return this.sourceLinks.hydrateSessions(sessions, ownerId);
     return Promise.all(
       sessions.map((session) => this.sourceLinks.hydrateSession(session, ownerId)),
     );

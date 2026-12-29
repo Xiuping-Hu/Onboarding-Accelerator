@@ -8,7 +8,7 @@ import type {
   PlanPhase,
   RefinedRequest,
 } from './ragWorkflow.contracts';
-import { ExecutionPlanSchema } from './ragWorkflow.contracts';
+import { ExecutionPlanSchema, MAX_CORRECTIONS } from './ragWorkflow.contracts';
 import { sha256 } from './ragWorkflow.refinement';
 
 export const registeredPlanningToolIds = new Set(['grounded-answer', 'knowledge-map-search']);
@@ -111,6 +111,7 @@ export function buildPlan(
 export function validatePlan(plan: ExecutionPlan): ExecutionPlan {
   const parsed = ExecutionPlanSchema.parse(plan);
   const phaseIds = new Set(parsed.phases.map((phase) => phase.phaseId));
+  if (phaseIds.size !== parsed.phases.length) throw new PlanValidationError('duplicate_phase');
 
   for (const phase of parsed.phases) {
     if (!registeredPlanningToolIds.has(phase.toolId)) {
@@ -128,14 +129,40 @@ export function validatePlan(plan: ExecutionPlan): ExecutionPlan {
   return parsed;
 }
 
+export function canCorrectPhase(phase: PlanPhase, failure: FailurePacket): boolean {
+  return (
+    phase.impact === 'read_only' &&
+    phase.approval === 'none' &&
+    phase.retryPolicy !== 'never' &&
+    (failure.failureClass === 'verification' ||
+      (failure.failureClass === 'plan_defect' &&
+        failure.errorCode === 'knowledge_map_unavailable' &&
+        phase.toolId === 'knowledge-map-search'))
+  );
+}
+
 export function correctPlanPhase(plan: ExecutionPlan, failure: FailurePacket): ExecutionPlan {
   const completed = new Set(failure.completedPhaseIds);
   const failed = plan.phases.find((phase) => phase.phaseId === failure.phaseId);
   if (!failed) throw new PlanValidationError('failed_phase_not_found', failure.phaseId);
+  if (failure.planRevision !== plan.revision || failure.phaseRevision !== failed.phaseRevision) {
+    throw new PlanValidationError('stale_phase', failed.phaseId);
+  }
+  if (
+    plan.revision >= MAX_CORRECTIONS ||
+    failed.impact !== 'read_only' ||
+    failed.retryPolicy === 'never' ||
+    failed.approval !== 'none' ||
+    (failure.failureClass !== 'plan_defect' && failure.failureClass !== 'verification')
+  ) {
+    throw new PlanValidationError('phase_not_correctable', failed.phaseId);
+  }
   if (completed.has(failed.phaseId)) {
     throw new PlanValidationError('completed_phase_cannot_be_replanned', failed.phaseId);
   }
 
+  const useGroundedAnswer =
+    failed.toolId === 'knowledge-map-search' && failure.errorCode === 'knowledge_map_unavailable';
   const affected = dependentPhaseIds(plan.phases, failed.phaseId);
   const phases = plan.phases.map((phase) => {
     if (phase.phaseId !== failed.phaseId && !affected.has(phase.phaseId)) return phase;
@@ -148,13 +175,17 @@ export function correctPlanPhase(plan: ExecutionPlan, failure: FailurePacket): E
       };
     }
 
-    const correctedToolId =
-      failure.errorCode === 'knowledge_map_unavailable' ? 'grounded-answer' : phase.toolId;
     return {
       ...phase,
       phaseRevision: phase.phaseRevision + 1,
-      toolId: correctedToolId,
-      title: `${phase.title} (corrected)`,
+      ...(useGroundedAnswer
+        ? {
+            toolId: 'grounded-answer',
+            title: 'Produce a grounded answer from authorized sources',
+            expectedOutputSchemaRef: 'grounded-answer-output-v1',
+            successChecks: ['Output is non-empty', 'Evidence references remain authorized'],
+          }
+        : {}),
       input: {
         ...phase.input,
         correctionReason: failure.safeMessage,
@@ -166,10 +197,14 @@ export function correctPlanPhase(plan: ExecutionPlan, failure: FailurePacket): E
     ...plan,
     revision: plan.revision + 1,
     phases,
-    choice: {
-      ...plan.choice,
-      why: `${plan.choice.why} The failed phase was revised after ${failure.errorCode}.`,
-    },
+    choice: useGroundedAnswer
+      ? {
+          ...plan.choice,
+          approach: 'fresh retrieval and grounded synthesis',
+          how: 'Use authorized sources to answer the original location request.',
+          why: 'The map is unavailable. The answer must pass the same evidence checks.',
+        }
+      : plan.choice,
   };
   return validatePlan({
     ...revised,

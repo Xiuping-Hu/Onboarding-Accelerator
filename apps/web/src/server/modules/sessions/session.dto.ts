@@ -6,6 +6,7 @@ import type {
   UpdateSessionResponse,
 } from '@onboarding/shared';
 import { z } from 'zod';
+import { encodeSessionId } from '../../../../../../packages/shared/src/sessionPath';
 
 export const UserSettingsSchema = z.object({
   webSearchEnabled: z.boolean().optional(),
@@ -17,7 +18,7 @@ export const CreateSessionBodySchema = z.object({
 });
 
 export const SessionIdParamsSchema = z.object({
-  sessionId: z.string().min(1),
+  sessionId: z.string().refine((id) => encodeSessionId(id) !== null, 'Invalid session ID.'),
 });
 
 export const UpdateSessionBodySchema = z.object({

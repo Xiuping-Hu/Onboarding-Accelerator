@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
+import { isHobbyProfile } from './deploymentProfile';
 import { embeddingProfileFor } from './embeddingProfile';
 
 loadDotEnv();
@@ -44,6 +45,9 @@ export interface ServerConfig {
   ragMaxChunksPerSource: number;
   ragVectorEnabled: boolean;
   ragVectorLimit: number;
+  ragVectorMinScore: number;
+  ragCacheMaxEntries: number;
+  ragCacheTtlMs: number;
   ragSeedKnowledgeEnabled: boolean;
   ragInputAdaptersEnabled: boolean;
   ragAllowedAccessScopes: string[];
@@ -72,6 +76,7 @@ export interface ServerConfig {
 }
 
 export function loadConfig(): ServerConfig {
+  const hobby = isHobbyProfile();
   const config: ServerConfig = {
     aiProvider: parseAiProvider(process.env.AI_PROVIDER),
     nodeEnv: process.env.NODE_ENV ?? 'development',
@@ -99,14 +104,14 @@ export function loadConfig(): ServerConfig {
     sessionStorePath: process.env.SESSION_STORE_PATH ?? 'data/sessions.json',
     logStorePath: process.env.LOG_STORE_PATH ?? 'data/events.jsonl',
     webSearchAllowed: process.env.WEB_SEARCH_ALLOWED === 'true',
-    openAiApiKey: process.env.OPENAI_API_KEY,
+    openAiApiKey: hobby ? undefined : process.env.OPENAI_API_KEY,
     openAiModel: process.env.OPENAI_MODEL ?? 'gpt-4o-mini',
     openAiTimeoutMs: Number.parseInt(process.env.OPENAI_TIMEOUT_MS ?? '12000', 10),
     openAiMaxRetries: Number.parseInt(process.env.OPENAI_MAX_RETRIES ?? '2', 10),
-    deepSeekApiKey: optionalString(process.env.DEEPSEEK_API_KEY),
+    deepSeekApiKey: hobby ? undefined : optionalString(process.env.DEEPSEEK_API_KEY),
     deepSeekBaseUrl: process.env.DEEPSEEK_BASE_URL ?? 'https://api.deepseek.com',
     deepSeekModel: process.env.DEEPSEEK_MODEL ?? 'deepseek-v4-flash',
-    embeddingProvider: parseEmbeddingProvider(process.env.EMBEDDING_PROVIDER),
+    embeddingProvider: hobby ? 'local' : parseEmbeddingProvider(process.env.EMBEDDING_PROVIDER),
     embeddingProfile: '',
     guideMaxDepth: Number.parseInt(process.env.GUIDE_MAX_DEPTH ?? '2', 10),
     ragKnowledgeMapEnabled: process.env.RAG_KNOWLEDGE_MAP_ENABLED === 'true',
@@ -116,14 +121,20 @@ export function loadConfig(): ServerConfig {
     ragMaxChunksPerSource: Number.parseInt(process.env.RAG_MAX_CHUNKS_PER_SOURCE ?? '8', 10),
     ragVectorEnabled: process.env.RAG_VECTOR_ENABLED === 'true',
     ragVectorLimit: Number.parseInt(process.env.RAG_VECTOR_LIMIT ?? '5', 10),
+    ragVectorMinScore: boundedSetting('RAG_VECTOR_MIN_SCORE', 0, 1, true),
+    ragCacheMaxEntries: boundedSetting('RAG_CACHE_MAX_ENTRIES', 128, 4096),
+    ragCacheTtlMs: boundedSetting('RAG_CACHE_TTL_MS', 60_000, 86_400_000),
     ragSeedKnowledgeEnabled:
       process.env.RAG_SEED_KNOWLEDGE_ENABLED === undefined
         ? (process.env.NODE_ENV ?? 'development') !== 'production'
         : process.env.RAG_SEED_KNOWLEDGE_ENABLED === 'true',
+    // Hobby retrieves reviewed data. Legacy per-question URL fetches would
+    // bypass the ingestion worker's time and byte limits.
     ragInputAdaptersEnabled:
-      process.env.RAG_INPUT_ADAPTERS_ENABLED === undefined
+      !hobby &&
+      (process.env.RAG_INPUT_ADAPTERS_ENABLED === undefined
         ? (process.env.NODE_ENV ?? 'development') !== 'production'
-        : process.env.RAG_INPUT_ADAPTERS_ENABLED === 'true',
+        : process.env.RAG_INPUT_ADAPTERS_ENABLED === 'true'),
     ragAllowedAccessScopes: parseList(process.env.RAG_ALLOWED_ACCESS_SCOPES || 'all_users'),
     openAiEmbeddingModel: process.env.OPENAI_EMBEDDING_MODEL ?? 'text-embedding-3-small',
     mastraRagWorkflowEnabled: process.env.MASTRA_RAG_WORKFLOW_ENABLED === 'true',
@@ -139,10 +150,10 @@ export function loadConfig(): ServerConfig {
     ),
     staticRoadmapEnabled: process.env.STATIC_ROADMAP_ENABLED === 'true',
     staticRoadmapRefreshClaimsEnabled:
-      process.env.STATIC_ROADMAP_REFRESH_CLAIMS_ENABLED !== 'false',
-    staticRoadmapBootstrapRequestId: optionalString(
-      process.env.STATIC_ROADMAP_BOOTSTRAP_REQUEST_ID,
-    ),
+      !hobby && process.env.STATIC_ROADMAP_REFRESH_CLAIMS_ENABLED !== 'false',
+    staticRoadmapBootstrapRequestId: hobby
+      ? undefined
+      : optionalString(process.env.STATIC_ROADMAP_BOOTSTRAP_REQUEST_ID),
     staticRoadmapAuthoritativeSourceId:
       process.env.STATIC_ROADMAP_AUTHORITATIVE_SOURCE_ID?.trim() || 'tax-consulting-sharepoint',
     staticRoadmapRetrievalLimitPerQuery: Number.parseInt(
@@ -295,6 +306,19 @@ function validateConfig(config: ServerConfig): void {
 
   // Next serves the UI and API from the same origin; CORS is only needed if a future client is
   // intentionally hosted elsewhere.
+}
+
+function boundedSetting(name: string, fallback: number, max: number, fractional = false): number {
+  const text = process.env[name]?.trim();
+  if (text === undefined) return fallback;
+  const syntax = fractional ? /^\d+(?:\.\d+)?$/ : /^\d+$/;
+  const value = Number(text);
+  if (!syntax.test(text) || !Number.isFinite(value) || value > max) {
+    throw new Error(
+      name + ' must be a ' + (fractional ? 'number' : 'whole number') + ' between 0 and ' + max,
+    );
+  }
+  return value;
 }
 
 function optionalString(value: string | undefined): string | undefined {

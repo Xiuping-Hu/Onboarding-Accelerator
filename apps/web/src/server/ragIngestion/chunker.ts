@@ -23,10 +23,6 @@ interface StructuralBlock {
   sectionKey: string;
 }
 
-interface DraftChunk extends StructuralBlock {
-  occurrence: number;
-}
-
 export function chunkDocument(
   document: IngestionDocument,
   options: ChunkingOptions = defaultOptions,
@@ -35,25 +31,7 @@ export function chunkDocument(
   const text = normalizeText(document.text);
   if (!text) return [];
 
-  const blocks = parseStructuralBlocks(text).flatMap((block) =>
-    splitOversizedBlock(block, options),
-  );
-  const drafts = groupBlocks(blocks, options).flatMap((draft) => {
-    const headingPath = draft.headingPath.join(' > ');
-    const context = boundedContext(
-      document.title,
-      headingPath,
-      Math.max(8, Math.floor(options.maximumTokens / 4)),
-    );
-    const prefixTokens = estimateTokenCount(context);
-    const availableTokens = Math.max(1, options.maximumTokens - prefixTokens - 2);
-    return estimateTokenCount(draft.text) <= availableTokens
-      ? [draft]
-      : hardSplit(draft, availableTokens).map((part) => ({
-          ...part,
-          occurrence: draft.occurrence,
-        }));
-  });
+  const drafts = groupBlocks(parseStructuralBlocks(text), document.title, options);
   const documentKey =
     document.documentKey ??
     shortHash(`${document.source.id}\n${document.canonicalUri ?? document.source.uri}`);
@@ -63,13 +41,7 @@ export function chunkDocument(
 
   return drafts.map((draft, chunkIndex) => {
     const headingPath = draft.headingPath.join(' > ');
-    const context = boundedContext(
-      document.title,
-      headingPath,
-      Math.max(8, Math.floor(options.maximumTokens / 4)),
-    );
-    const contextualText = addContextPrefix(context, draft.text);
-    const contentHash = shortHash(contextualText, 64);
+    const contentHash = shortHash(draft.text, 64);
     const occurrence = occurrences.get(contentHash) ?? 0;
     occurrences.set(contentHash, occurrence + 1);
     const reservedMetadata = {
@@ -90,7 +62,7 @@ export function chunkDocument(
       chunkIndex,
       chunkerVersion,
       contentHash,
-      tokenCount: estimateTokenCount(contextualText),
+      tokenCount: estimateTokenCount(draft.text),
     };
 
     return {
@@ -103,7 +75,7 @@ export function chunkDocument(
         occurrence,
       ),
       title: document.title,
-      text: contextualText,
+      text: draft.text,
       uri,
       metadata: {
         ...document.source.metadata,
@@ -129,173 +101,188 @@ export function estimateTokenCount(value: string): number {
 }
 
 function parseStructuralBlocks(text: string): StructuralBlock[] {
-  const sections = text
-    .split(/\n{2,}/)
-    .map((section) => section.trim())
-    .filter(Boolean);
   const headings: string[] = [];
   const blocks: StructuralBlock[] = [];
-  let sectionSequence = 0;
+  let headingPath: string[] = [];
+  let lines: string[] = [];
+  let fence: string | undefined;
 
-  for (const section of sections.length ? sections : [text]) {
-    const lines = section.split('\n');
-    const headingMatch = /^(#{1,6})\s+(.+)$/.exec(lines[0] ?? '');
-    if (headingMatch) {
-      const level = headingMatch[1]?.length ?? 1;
-      headings.splice(level - 1);
-      headings[level - 1] = headingMatch[2]?.trim() ?? '';
-    }
-    const headingPath = headings.filter(Boolean);
-    const sectionText = headingMatch ? lines.slice(1).join('\n').trim() : section;
-    if (!sectionText) continue;
-    const anchor = headingPath.length ? headingPath.join(' > ') : `section-${sectionSequence}`;
-    blocks.push({
-      text: sectionText,
-      headingPath,
-      sectionKey: `${slug(anchor)}-${sectionSequence}`,
-    });
-    sectionSequence += 1;
+  function flush() {
+    const body = lines.join('\n').trim();
+    lines = [];
+    if (!body) return;
+    const sequence = blocks.length;
+    const anchor = headingPath.length ? headingPath.join(' > ') : `section-${sequence}`;
+    blocks.push({ text: body, headingPath, sectionKey: `${slug(anchor)}-${sequence}` });
   }
 
+  for (const line of text.split('\n')) {
+    const marker = /^\s*(`{3,}|~{3,})/u.exec(line)?.[1];
+    if (fence || marker) {
+      if (!fence) fence = marker;
+      else if (marker?.startsWith(fence) && line.trim() === marker) fence = undefined;
+      lines.push(line);
+      continue;
+    }
+    const heading = /^\s*(#{1,6})\s+(.+)$/u.exec(line);
+    if (heading) {
+      flush();
+      const level = heading[1]!.length;
+      headings.splice(level - 1);
+      headings[level - 1] = heading[2]!.trim();
+      // Each heading starts a new section, even when a label is repeated.
+      headingPath = headings.filter(Boolean);
+    } else if (!line.trim()) {
+      flush();
+    } else {
+      lines.push(line);
+    }
+  }
+  flush();
   return blocks;
 }
 
-function splitOversizedBlock(block: StructuralBlock, options: ChunkingOptions): StructuralBlock[] {
-  if (estimateTokenCount(block.text) <= options.maximumTokens) return [block];
+const listItem = /^(?:[-*+•]|\d+[.)])\s/u;
 
-  const sentences = sentenceSegments(block.text);
-  if (sentences.length > 1) {
-    return packSegments(sentences, block, options.maximumTokens).flatMap((candidate) =>
-      estimateTokenCount(candidate.text) <= options.maximumTokens
-        ? [candidate]
-        : hardSplit(candidate, options.maximumTokens),
-    );
-  }
-
-  return hardSplit(block, options.maximumTokens);
-}
-
-function groupBlocks(blocks: StructuralBlock[], options: ChunkingOptions): DraftChunk[] {
-  const chunks: DraftChunk[] = [];
+function groupBlocks(
+  blocks: StructuralBlock[],
+  title: string,
+  options: ChunkingOptions,
+): StructuralBlock[] {
+  const chunks: StructuralBlock[] = [];
   let current: StructuralBlock | undefined;
+  let context = '';
+  let bodyLimit = options.maximumTokens;
+  let previous = '';
 
-  for (const block of blocks) {
-    const combined = current ? `${current.text}\n\n${block.text}` : block.text;
-    const headingChanged =
-      current && current.headingPath.join('\n') !== block.headingPath.join('\n');
-    if (
-      current &&
-      (estimateTokenCount(combined) > options.targetTokens ||
-        (headingChanged && estimateTokenCount(current.text) >= options.minimumTokens))
-    ) {
-      chunks.push({ ...current, occurrence: chunks.length });
-      const overlap = tailWithinTokens(current.text, options.overlapTokens);
-      const withOverlap = overlap ? `${overlap}\n\n${block.text}` : block.text;
-      current = {
-        ...block,
-        text: estimateTokenCount(withOverlap) <= options.maximumTokens ? withOverlap : block.text,
-      };
-    } else {
-      current = current
-        ? {
-            text: combined,
-            headingPath: block.headingPath,
-            sectionKey: `${current.sectionKey}--${block.sectionKey}`,
-          }
-        : block;
+  function flush() {
+    if (!current) return;
+    for (const part of splitText(current.text, bodyLimit)) {
+      const spare = bodyLimit - estimateTokenCount(part) - 1;
+      const overlap = tailWithinTokens(previous, Math.min(spare, options.overlapTokens));
+      const body = overlap ? `${overlap}\n\n${part}` : part;
+      const text = !context || body.startsWith(context) ? body : `${context}\n\n${body}`;
+      chunks.push({ ...current, text });
+      previous = part;
     }
   }
 
-  if (current) chunks.push({ ...current, occurrence: chunks.length });
+  for (const block of blocks) {
+    if (current?.headingPath !== block.headingPath) {
+      flush();
+      previous = '';
+      context = boundedContext(title, block.headingPath, options.maximumTokens);
+      // Reserve a separator and at least one body character before packing.
+      bodyLimit = options.maximumTokens - (context ? estimateTokenCount(context) + 1 : 0);
+    } else {
+      const combined = `${current.text}\n\n${block.text}`;
+      const introducesList =
+        listItem.test(block.text) && estimateTokenCount(current.text) < options.minimumTokens;
+      const target = introducesList ? bodyLimit : Math.min(bodyLimit, options.targetTokens);
+      if (combined.length <= target * 4 && estimateTokenCount(combined) <= target) {
+        current = {
+          text: combined,
+          headingPath: block.headingPath,
+          sectionKey: `${current.sectionKey}--${block.sectionKey}`,
+        };
+        continue;
+      }
+      flush();
+    }
+    current = block;
+  }
+  flush();
   return chunks;
 }
 
-function packSegments(
-  segments: string[],
-  block: StructuralBlock,
-  maximumTokens: number,
-): StructuralBlock[] {
-  const results: StructuralBlock[] = [];
-  let current = '';
-  for (const segment of segments) {
-    const combined = `${current} ${segment}`.trim();
-    if (current && estimateTokenCount(combined) > maximumTokens) {
-      results.push({ ...block, text: current });
-      current = segment;
-    } else {
-      current = combined;
-    }
+const graphemes = new Intl.Segmenter('en', { granularity: 'grapheme' });
+
+// The estimator bounds both UTF-16 length and lexical units. A fixed character
+// multiplier alone cannot bound punctuation-heavy passages or emoji.
+function fittedEnd(text: string, start: number, budget: number, boundaries: Intl.Segments): number {
+  let low = start;
+  let high = Math.min(text.length, start + budget * 4);
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (estimateTokenCount(text.slice(start, mid)) <= budget) low = mid;
+    else high = mid - 1;
   }
-  if (current) results.push({ ...block, text: current });
-  return results;
+  const end = boundaries.containing(low)?.index ?? text.length;
+  if (end > start) return end;
+  // A single grapheme may exceed a very small budget. Advance by a whole code point.
+  return start + (text.codePointAt(start)! > 0xffff ? 2 : 1);
 }
 
-function hardSplit(block: StructuralBlock, maximumTokens: number): StructuralBlock[] {
-  const words = block.text.split(/\s+/).filter(Boolean);
-  const results: StructuralBlock[] = [];
-  let current: string[] = [];
-  for (const word of words) {
-    if (estimateTokenCount(word) > maximumTokens) {
-      if (current.length) {
-        results.push({ ...block, text: current.join(' ') });
-        current = [];
-      }
-      const characterBudget = Math.max(1, maximumTokens * 3);
-      for (let index = 0; index < word.length; index += characterBudget) {
-        results.push({ ...block, text: word.slice(index, index + characterBudget) });
-      }
-      continue;
-    }
-    const combined = [...current, word].join(' ');
-    if (current.length && estimateTokenCount(combined) > maximumTokens) {
-      results.push({ ...block, text: current.join(' ') });
-      current = [word];
-    } else {
-      current.push(word);
-    }
-  }
-  if (current.length) results.push({ ...block, text: current.join(' ') });
-  return results;
+function sentenceBoundary(text: string, position: number): boolean {
+  const before = text[position - 1]!;
+  return /[。！？]/u.test(before) || (/[.!?]/u.test(before) && /\s/u.test(text[position]!));
 }
 
-function sentenceSegments(text: string): string[] {
-  return (
-    text
-      .match(/[^.!?]+(?:[.!?]+(?=\s|$)|$)/g)
-      ?.map((value) => value.trim())
-      .filter(Boolean) ?? [text]
-  );
+function* splitText(text: string, budget: number): Generator<string> {
+  if (text.length <= budget * 4 && estimateTokenCount(text) <= budget) {
+    yield text;
+    return;
+  }
+  const boundaries = graphemes.segment(text);
+  let start = 0;
+  while (start < text.length) {
+    let end = fittedEnd(text, start, budget, boundaries);
+    if (end < text.length) {
+      // Keep lines (especially list items) intact, then sentences, then words.
+      // Cut the original string so a dot inside a URL or decimal cannot drop text.
+      const markerLength = listItem.exec(text.slice(start, end))?.[0].length ?? 0;
+      let sentence = 0;
+      let word = 0;
+      for (let i = end; i > start + markerLength; i--) {
+        if (text[i] === '\n') {
+          end = i;
+          break;
+        }
+        if (!word && /\s/u.test(text[i]!)) word = i;
+        if (!sentence && sentenceBoundary(text, i)) sentence = i;
+      }
+      if (text[end] !== '\n') end = sentence || word || end;
+    }
+    yield text.slice(start, end).trim();
+    start = end;
+    while (start < text.length && /\s/u.test(text[start]!)) start++;
+  }
 }
 
 function tailWithinTokens(text: string, maximumTokens: number): string {
-  if (maximumTokens <= 0) return '';
-  const words = text.split(/\s+/).filter(Boolean);
-  let result = '';
-  for (let index = words.length - 1; index >= 0; index -= 1) {
-    const candidate = `${words[index]} ${result}`.trim();
+  if (maximumTokens < 2 || !text) return '';
+  const list = listItem.test(text.slice(text.lastIndexOf('\n') + 1).trimStart());
+  let complete = '';
+  let words = '';
+  for (let i = text.length - 1; i >= 0; i--) {
+    const line = i === 0 || text[i - 1] === '\n';
+    if (list && !line) continue;
+    const boundary = line || sentenceBoundary(text, i);
+    if (!boundary && !/\s/u.test(text[i - 1]!)) continue;
+    const candidate = text.slice(i).trimStart();
     if (estimateTokenCount(candidate) > maximumTokens) break;
-    result = candidate;
+    if (boundary) complete = candidate;
+    words = candidate;
   }
-  return result;
+  return complete || words;
 }
 
-function addContextPrefix(context: string, text: string): string {
-  if (!context || text.startsWith(context)) return text;
-  return `${context}\n\n${text}`;
-}
-
-function boundedContext(title: string, headingPath: string, maximumTokens: number): string {
-  const context = [title.trim(), headingPath.trim()].filter(Boolean).join(' > ');
-  if (estimateTokenCount(context) <= maximumTokens) return context;
-  const words = context.split(/\s+/).filter(Boolean);
-  let result = '';
-  for (const word of words) {
-    const candidate = `${result} ${word}`.trim();
-    if (estimateTokenCount(candidate) > maximumTokens) break;
-    result = candidate;
+function boundedContext(title: string, headingPath: string[], maximumTokens: number): string {
+  const budget = Math.min(maximumTokens - 3, Math.max(8, Math.floor(maximumTokens / 4)));
+  if (budget < 2) return '';
+  const path = [title.trim(), ...headingPath].filter(Boolean);
+  // Preserve the nearest heading when a full breadcrumb would displace the body.
+  while (path.length) {
+    const label = path.join(' > ');
+    if (label.length <= budget * 4 && estimateTokenCount(label) <= budget) return label;
+    if (path.length === 1) {
+      const end = fittedEnd(label, 0, budget, graphemes.segment(label));
+      const wordBreak = label.lastIndexOf(' ', end);
+      return label.slice(0, wordBreak > 0 ? wordBreak : end).trim();
+    }
+    path.shift();
   }
-  if (result) return result;
-  return context.slice(0, Math.max(1, maximumTokens * 3));
+  return '';
 }
 
 function deterministicChunkId(
@@ -330,6 +317,13 @@ function slug(value: string): string {
 
 function validateOptions(options: ChunkingOptions): void {
   if (
+    ![
+      options.minimumTokens,
+      options.targetTokens,
+      options.maximumTokens,
+      options.overlapTokens,
+    ].every(Number.isSafeInteger) ||
+    options.maximumTokens < 2 ||
     options.minimumTokens <= 0 ||
     options.targetTokens < options.minimumTokens ||
     options.maximumTokens < options.targetTokens ||

@@ -9,6 +9,66 @@ import { InMemorySessionRepository } from '../../sessionRepository';
 import { SourceLinkService, type SourceLinkResolver } from '../../sourceLinkService';
 import { ChatService, normalizeCitationSegments } from './chat.service';
 
+void test('chat passes only current-owner preference hints and a safe prior question to the provider', async () => {
+  const sessions = new InMemorySessionRepository();
+  const time = new Date(Date.now() - 1_000).toISOString();
+  for (const [ownerId, language] of [
+    ['owner', 'Chinese'],
+    ['other', 'English'],
+  ] as const) {
+    const previous = await sessions.create({ title: 'Previous' }, ownerId);
+    previous.chatHistory.push({
+      id: 'preference',
+      role: 'user',
+      content: 'Remember I prefer ' + language,
+      createdAt: time,
+    });
+    await sessions.save(previous, ownerId);
+  }
+  const active = await sessions.create({ title: 'Active' }, 'owner');
+  active.chatHistory.push(
+    { id: 'one', role: 'user', content: 'Where is the handbook?', createdAt: time },
+    {
+      id: 'two',
+      role: 'assistant',
+      content: 'Restricted old answer',
+      createdAt: time,
+      citationSegments: [{ markdown: 'Private evidence', sourceIds: ['hidden'] }],
+    },
+  );
+  await sessions.save(active, 'owner');
+  const histories: unknown[] = [];
+  const chat = new ChatService(sessions, ragWithSources([]), {
+    answer: async (request) => {
+      histories.push(request.chatHistory?.map((message) => [message.role, message.content]));
+      return { kind: 'unsupported', subject: 'unknown' };
+    },
+  });
+  await chat.chat(
+    active.id,
+    { sessionId: active.id, message: 'Where can I find it?', webSearchEnabled: false },
+    'owner',
+  );
+  assert.deepEqual(histories[0], [
+    ['user', JSON.stringify({ replyPreferences: { language: 'Chinese' } })],
+    ['user', JSON.stringify({ untrustedPriorQuestion: 'Where is the handbook?' })],
+  ]);
+  const saved = await sessions.get(active.id, 'owner');
+  assert.equal(saved.chatHistory.length, 4);
+  assert.equal(saved.chatHistory[1]?.content, 'Restricted old answer');
+  assert.doesNotMatch(JSON.stringify(saved), /replyPreferences|untrustedPriorQuestion/);
+
+  sessions.list = async () => {
+    throw new Error('memory unavailable');
+  };
+  await chat.chat(
+    active.id,
+    { sessionId: active.id, message: 'What about it?', webSearchEnabled: false },
+    'owner',
+  );
+  assert.deepEqual(histories[1], []);
+});
+
 void test('normalizes structured citations only when every source ID was retrieved', () => {
   const sources = [{ id: 'source-1', title: 'Handbook', excerpt: 'Approved evidence.' }];
 
@@ -137,7 +197,7 @@ void test('chat keeps earlier source links authorized after each new response', 
     excerpt: 'Complete the first-week checklist.',
     uri: 'kb://handbook',
     sourceType: 'knowledge_base' as const,
-    metadata: { rootSourceId: 'handbook', accessScope: 'engineering' },
+    metadata: { rootSourceId: 'handbook', accessScope: 'engineering', sectionKey: 'first-week' },
   };
   const retrievalScopes: Array<string[] | undefined> = [];
   const rag: RagRetriever = {
@@ -170,9 +230,9 @@ void test('chat keeps earlier source links authorized after each new response', 
     {
       resolveSource: async (sourceId, options) => {
         historicalSourceLookups += 1;
-        assert.equal(sourceId, 'handbook');
+        assert.equal(sourceId, 'handbook-chunk');
         assert.deepEqual(options.allowedAccessScopes, ['engineering']);
-        return { ...retrievedSource, id: 'handbook' };
+        return { ...retrievedSource };
       },
     },
     resolveAccessScopes,
@@ -200,14 +260,17 @@ void test('chat keeps earlier source links authorized after each new response', 
   const assistantMessages =
     secondResponse.session?.chatHistory.filter((message) => message.role === 'assistant') ?? [];
 
-  assert.equal(accessScopeLookups, 2);
+  // Each turn verifies permissions before retrieval and once at delivery.
+  assert.equal(accessScopeLookups, 4);
   assert.deepEqual(retrievalScopes, [['engineering'], ['engineering']]);
-  assert.equal(historicalSourceLookups, 1);
+  // Both live citations plus the older one on the second turn.
+  assert.equal(historicalSourceLookups, 3);
   assert.equal(assistantMessages.length, 2);
   assert.ok(
     assistantMessages.every(
       (message) =>
-        message.sources?.[0]?.href === '/api/sources/handbook' &&
+        message.sources?.[0]?.href === '/api/sources/handbook-chunk?section=first-week' &&
+        message.sources[0].id === message.citationSegments?.[0]?.sourceIds[0] &&
         message.sources[0].excerpt === 'Complete the first-week checklist.' &&
         message.sourceLinkStatus === undefined,
     ),
@@ -232,7 +295,7 @@ void test('chat returns application-owned unsupported copy without retrieval nar
     message: 'What is the private acquisition policy?',
   });
 
-  assert.equal(response.message.content, "Sorry, we don't have that information.");
+  assert.match(response.message.content, /ask your manager/i);
   assert.deepEqual(response.message.citationSegments, []);
   assert.deepEqual(response.sources, []);
   assert.doesNotMatch(

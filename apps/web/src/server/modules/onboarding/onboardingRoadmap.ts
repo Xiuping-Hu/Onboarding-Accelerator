@@ -343,6 +343,8 @@ function reconcileTasks(input: {
         ...existing,
         definitionId: definition.id,
         stageId: stage.id,
+        // Even a first completion must be based on the current acceptance criteria.
+        revision: meaningChanged ? existing.revision + 1 : existing.revision,
         ...(definition.dueOffsetDays !== undefined
           ? { dueAt: addDays(input.startAt, definition.dueOffsetDays) }
           : { dueAt: undefined }),
@@ -351,7 +353,6 @@ function reconcileTasks(input: {
               status: 'not_started',
               completedAt: undefined,
               completedBy: undefined,
-              revision: existing.revision + 1,
             }
           : {}),
       };

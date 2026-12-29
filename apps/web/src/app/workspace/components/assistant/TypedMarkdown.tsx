@@ -22,40 +22,41 @@ interface InlineCitation {
   unavailable: boolean;
 }
 
-function createMarkdownComponents(citation?: InlineCitation): Components {
-  return {
-    a: ({ children, href, node: _node, ...props }) => {
-      if (href === INLINE_CITATION_HREF) {
-        if (!citation) return <>{children}</>;
-
-        return (
-          <AssistantSourcesPopover
-            inline
-            sources={citation.sources}
-            unavailable={citation.unavailable}
-          />
-        );
-      }
-
-      if (!isSafeMarkdownHref(href)) {
-        return <>{children}</>;
-      }
+// Keep the link component stable so an unchanged citation retains keyboard focus.
+const CitationContext = React.createContext<InlineCitation | undefined>(undefined);
+const markdownComponents: Components = {
+  a: function MarkdownLink({ children, href, node: _node, ...props }) {
+    const citation = React.useContext(CitationContext);
+    if (href === INLINE_CITATION_HREF) {
+      if (!citation) return <>{children}</>;
 
       return (
-        <a
-          className="text-indigo-700 underline [overflow-wrap:anywhere] focus-visible:rounded-sm focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-          href={href}
-          rel="noopener noreferrer"
-          target="_blank"
-          {...props}
-        >
-          {children}
-          <span className="sr-only"> (opens in a new tab)</span>
-        </a>
+        <AssistantSourcesPopover
+          inline
+          sources={citation.sources}
+          unavailable={citation.unavailable}
+        />
       );
-    },
-  };
-}
+    }
+
+    if (!isSafeMarkdownHref(href)) {
+      return <>{children}</>;
+    }
+
+    return (
+      <a
+        className="text-indigo-700 underline [overflow-wrap:anywhere] focus-visible:rounded-sm focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+        href={href}
+        rel="noopener noreferrer"
+        target="_blank"
+        {...props}
+      >
+        {children}
+        <span className="sr-only"> (opens in a new tab)</span>
+      </a>
+    );
+  },
+};
 
 export function TypedMarkdown({
   animate,
@@ -160,7 +161,14 @@ function StructuredMarkdown({
   sourcesUnavailable: boolean;
   visibleLength: number;
 }) {
-  const sourceById = new Map(sources.map((source) => [source.id, source]));
+  // Older replies can identify several sections by the same document ID.
+  // Keep every locator for validation and let the popover deduplicate exact URLs.
+  const sourcesById = new Map<string, KnowledgeSource[]>();
+  for (const source of sources) {
+    const matches = sourcesById.get(source.id);
+    if (matches) matches.push(source);
+    else sourcesById.set(source.id, [source]);
+  }
   let offset = 0;
 
   return segments.map((segment, index) => {
@@ -174,14 +182,14 @@ function StructuredMarkdown({
       Math.min(segment.markdown.length, visibleLength - start),
     );
     const isComplete = visibleLength >= end;
-    const citationSources = segment.sourceIds.map((sourceId) => sourceById.get(sourceId));
-    const citationUnavailable = sourcesUnavailable || citationSources.some((source) => !source);
-    const resolvedSources = citationSources.filter((source): source is KnowledgeSource =>
-      Boolean(source),
-    );
+    const sourceIds = [...new Set(segment.sourceIds)];
+    const citationUnavailable = sourcesUnavailable || sourceIds.some((id) => !sourcesById.has(id));
     const citation =
       isComplete && segment.sourceIds.length > 0
-        ? { sources: resolvedSources, unavailable: citationUnavailable }
+        ? {
+            sources: sourceIds.flatMap((id) => sourcesById.get(id) ?? []),
+            unavailable: citationUnavailable,
+          }
         : undefined;
 
     return (
@@ -194,13 +202,15 @@ function StructuredMarkdown({
 
 function Markdown({ content, citation }: { content: string; citation?: InlineCitation }) {
   return (
-    <ReactMarkdown
-      components={createMarkdownComponents(citation)}
-      remarkPlugins={citation ? [remarkGfm, remarkInlineCitation] : [remarkGfm]}
-      urlTransform={(url) => (url === INLINE_CITATION_HREF || isSafeMarkdownHref(url) ? url : '')}
-    >
-      {content}
-    </ReactMarkdown>
+    <CitationContext.Provider value={citation}>
+      <ReactMarkdown
+        components={markdownComponents}
+        remarkPlugins={citation ? [remarkGfm, remarkInlineCitation] : [remarkGfm]}
+        urlTransform={(url) => (url === INLINE_CITATION_HREF || isSafeMarkdownHref(url) ? url : '')}
+      >
+        {content}
+      </ReactMarkdown>
+    </CitationContext.Provider>
   );
 }
 

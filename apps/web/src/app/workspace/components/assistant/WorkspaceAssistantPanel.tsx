@@ -1,6 +1,7 @@
 'use client';
 
 import { ChevronLeftIcon, ChevronRightIcon, SparklesIcon } from 'lucide-react';
+import { useLayoutEffect, useRef } from 'react';
 import type { WorkspaceController } from '@/features/workspace/controller/workspaceController.types';
 import { getAssistantDrawerToggleLabel } from '@/features/workspace/workspaceModel';
 import { Button } from '@/components/ui/button';
@@ -8,6 +9,7 @@ import { Tabs, TabsContent } from '@/components/ui/tabs';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
 import { AgentChatDrawer } from './AgentChatDrawer';
+import { useImportedDraft } from './ImportedDraft';
 import type { WorkspaceAssistantSizing } from './useWorkspaceAssistantSizing';
 import { WorkspaceAssistantRuntimeProvider } from './WorkspaceAssistantRuntimeProvider';
 import { WorkspaceSessionTabs } from './WorkspaceSessionTabs';
@@ -23,6 +25,22 @@ export function WorkspaceAssistantPanel({
   sizing: WorkspaceAssistantSizing;
   userLabel: string;
 }) {
+  const draft = useImportedDraft(assistant);
+  const panelBody = useRef<HTMLDivElement>(null);
+  const restoreToggleFocus = useRef(false);
+  function toggleAssistant() {
+    restoreToggleFocus.current = true;
+    assistant.setMinimized(!assistant.isMinimized);
+  }
+  useLayoutEffect(() => {
+    // Only restore focus for an explicit toggle, never when a draft opens the panel.
+    if (!restoreToggleFocus.current) return;
+    restoreToggleFocus.current = false;
+    panelBody.current
+      ?.querySelector<HTMLButtonElement>('button[aria-controls="onboarding-assistant-content"]')
+      ?.focus();
+  }, [assistant.isMinimized]);
+
   const toggleTooltip = sizing.isExpanded
     ? 'Click to restore · Drag the divider to resize'
     : 'Click to expand · Drag the divider to resize';
@@ -45,7 +63,7 @@ export function WorkspaceAssistantPanel({
       <aside
         aria-label="Onboarding assistant"
         className={cn(
-          'relative flex h-full min-h-0 min-w-0 max-lg:mx-6 max-lg:mb-8 max-lg:h-[min(640px,82vh)] max-lg:w-[calc(100%-48px)] max-md:mx-4 max-md:mb-7 max-md:h-[min(680px,82vh)] max-md:w-[calc(100%-32px)]',
+          'relative flex h-full min-h-0 min-w-0 max-lg:mx-6 max-lg:mb-8 max-lg:h-160 max-lg:w-[calc(100%-48px)] max-md:mx-4 max-md:mb-7 max-md:h-[clamp(40rem,82dvh,42.5rem)] max-md:w-[calc(100%-32px)]',
           assistant.isMinimized &&
             'h-16 min-h-16 max-lg:ml-auto max-lg:h-16 max-lg:w-16 max-md:h-16 max-md:w-16',
         )}
@@ -61,6 +79,7 @@ export function WorkspaceAssistantPanel({
               'items-center justify-center border-workspace-assistant/20 bg-workspace-assistant-soft',
           )}
           id="onboarding-assistant-panel-body"
+          ref={panelBody}
         >
           {assistant.isMinimized ? (
             <Button
@@ -68,7 +87,7 @@ export function WorkspaceAssistantPanel({
               aria-expanded="false"
               aria-label={getAssistantDrawerToggleLabel(true)}
               className="size-11 bg-workspace-assistant text-white hover:bg-indigo-700"
-              onClick={() => assistant.setMinimized(false)}
+              onClick={toggleAssistant}
               size="icon"
               type="button"
             >
@@ -96,10 +115,11 @@ export function WorkspaceAssistantPanel({
                   <div className="flex min-h-0 min-w-0 flex-1" id="onboarding-assistant-content">
                     <AgentChatDrawer
                       canSend={Boolean(assistant.activeSessionId)}
+                      draft={draft}
                       isRunning={assistant.isRunning}
                       messages={assistant.activeMessages}
                       onAddReference={assistant.onAddReference}
-                      onMinimize={() => assistant.setMinimized(true)}
+                      onMinimize={toggleAssistant}
                       onRemoveReference={assistant.onRemoveReference}
                       onSendSuggestion={assistant.onSendMessage}
                       referenceCandidate={assistant.referenceCandidate}

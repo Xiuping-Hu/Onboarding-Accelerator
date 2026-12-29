@@ -1,6 +1,9 @@
 import type { ReactNode, RefObject } from 'react';
 import { cn } from '@/lib/utils';
-import { WorkspaceMobileNavigation } from './navigation/WorkspaceMobileNavigation';
+import {
+  restoreNavigationFocus,
+  WorkspaceMobileNavigation,
+} from './navigation/WorkspaceMobileNavigation';
 import { WorkspaceNavigationRail } from './navigation/WorkspaceNavigationRail';
 
 export function WorkspaceFrame({
@@ -55,6 +58,9 @@ export function WorkspaceFrame({
       data-assistant-resizing={isAssistantResizing ? 'true' : 'false'}
       data-assistant-width={Math.round(assistantWidth)}
       data-navigation-collapsed={collapsed ? 'true' : 'false'}
+      onBlur={(event) => {
+        if (!event.relatedTarget) restoreNavigationFocus(event.target);
+      }}
     >
       <WorkspaceNavigationRail
         collapsed={collapsed}

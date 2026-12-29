@@ -3,6 +3,7 @@ import { readFile, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { extname, join } from 'node:path';
 import { promisify } from 'node:util';
+import { isHobbyProfile } from '../deploymentProfile';
 import { openAiFetch } from '../infrastructure/ai/providerFetch';
 import { extractTitleFromHtml, stripHtml } from '../ragAdapters/textRetrieval';
 import type { AcquiredArtifact, ContentExtractor, IngestionDocument } from './types';
@@ -122,6 +123,8 @@ export class PdfExtractor implements ContentExtractor {
     let text = await pdfToText(data);
     if (!text.trim()) {
       const path = artifact.path;
+      if (isHobbyProfile())
+        throw new Error('Hobby ingestion cannot run OCR. Provide an approved text export.');
       if (!path) {
         throw new Error(`PDF ${artifact.source.id} contained no extractable text.`);
       }
@@ -162,6 +165,10 @@ export class AudioExtractor implements ContentExtractor {
   }
 
   async extract(artifact: AcquiredArtifact): Promise<IngestionDocument[]> {
+    if (isHobbyProfile())
+      throw new Error(
+        'Hobby ingestion cannot run audio transcription. Provide an approved transcript.',
+      );
     if (!artifact.source.reviewed) {
       throw new Error(
         `Audio source ${artifact.source.id} must be reviewed or redacted before indexing.`,

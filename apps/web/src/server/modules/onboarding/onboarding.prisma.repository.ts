@@ -3,6 +3,7 @@ import type { Prisma, PrismaClient } from '@/generated/prisma/client';
 import type { OnboardingTaskStatus } from '@onboarding/shared';
 import {
   ActiveOnboardingPlanError,
+  matchesTaskCommand,
   type CancelOnboardingPlanInput,
   type CancelOnboardingPlanResult,
   type CreateOnboardingPlanInput,
@@ -21,6 +22,26 @@ import {
 } from './onboarding.repository';
 
 type Database = PrismaClient | Prisma.TransactionClient;
+
+// Lock the plan before reading any dependent tasks or creating an immutable version.
+// All three write paths must observe the same revision through their event insert.
+async function lockActivePlan(transaction: Prisma.TransactionClient, ownerId: string) {
+  const [plan] = await transaction.$queryRaw<
+    { id: string; revision: number; definitionVersionId: string }[]
+  >`
+    SELECT id, revision, definition_version_id AS "definitionVersionId"
+    FROM onboarding_plans WHERE owner_id = ${ownerId} AND status = 'active'
+    FOR UPDATE
+  `;
+  return plan;
+}
+
+const taskCommandFields = {
+  taskId: true,
+  toStatus: true,
+  source: true,
+  taskRevision: true,
+} as const;
 
 export class PrismaOnboardingRepository implements OnboardingRepository {
   constructor(private readonly db: PrismaClient) {}
@@ -123,39 +144,35 @@ export class PrismaOnboardingRepository implements OnboardingRepository {
   async transitionTask(input: TransitionTaskInput): Promise<TransitionTaskResult> {
     try {
       return await this.db.$transaction(async (transaction) => {
-        const plan = await transaction.onboardingPlan.findFirst({
-          where: {
-            ownerId: input.ownerId,
-            status: 'active',
-          },
-          include: { taskInstances: true },
-        });
+        const plan = await lockActivePlan(transaction, input.ownerId);
         if (!plan) return { kind: 'not_found' } as const;
+        const current = await loadAggregate(transaction, plan.id);
+        const task = current.tasks.find((candidate) => candidate.id === input.taskId);
+        if (!task) return { kind: 'not_found' } as const;
 
         const duplicate = await transaction.onboardingTaskEvent.findFirst({
           where: { planId: plan.id, idempotencyKey: input.idempotencyKey },
-          select: { taskId: true, toStatus: true, source: true },
+          select: taskCommandFields,
         });
         if (duplicate) {
-          return duplicate.taskId === input.taskId &&
-            duplicate.toStatus === input.status &&
-            duplicate.source === input.source
-            ? ({
-                kind: 'duplicate',
-                aggregate: await loadAggregate(transaction, plan.id),
-              } as const)
+          return matchesTaskCommand(duplicate, input)
+            ? ({ kind: 'duplicate', aggregate: current } as const)
             : ({ kind: 'idempotency_conflict' } as const);
         }
 
-        const task = plan.taskInstances.find((candidate) => candidate.id === input.taskId);
-        if (!task) return { kind: 'not_found' } as const;
         if (task.revision !== input.expectedRevision) {
           return { kind: 'revision_conflict', actualRevision: task.revision } as const;
         }
         if (task.status === input.status) return { kind: 'no_change' } as const;
+        input.assertAllowed(current, task);
 
         const updated = await transaction.onboardingTaskInstance.updateMany({
-          where: { id: task.id, planId: plan.id, revision: input.expectedRevision },
+          where: {
+            id: task.id,
+            planId: plan.id,
+            revision: input.expectedRevision,
+            retiredAt: null,
+          },
           data: {
             status: input.status,
             revision: { increment: 1 },
@@ -201,12 +218,9 @@ export class PrismaOnboardingRepository implements OnboardingRepository {
       if (!aggregate) return { kind: 'not_found' };
       const duplicate = await this.db.onboardingTaskEvent.findFirst({
         where: { planId: aggregate.plan.id, idempotencyKey: input.idempotencyKey },
-        select: { taskId: true, toStatus: true, source: true },
+        select: taskCommandFields,
       });
-      return duplicate &&
-        duplicate.taskId === input.taskId &&
-        duplicate.toStatus === input.status &&
-        duplicate.source === input.source
+      return duplicate && matchesTaskCommand(duplicate, input)
         ? { kind: 'duplicate', aggregate }
         : duplicate
           ? { kind: 'idempotency_conflict' }
@@ -217,11 +231,11 @@ export class PrismaOnboardingRepository implements OnboardingRepository {
   async mutatePlan(input: MutateOnboardingPlanInput): Promise<MutateOnboardingPlanResult> {
     try {
       return await this.db.$transaction(async (transaction) => {
-        const plan = await transaction.onboardingPlan.findFirst({
-          where: { ownerId: input.ownerId, status: 'active' },
-          select: { id: true, revision: true },
-        });
+        const plan = await lockActivePlan(transaction, input.ownerId);
         if (!plan) return { kind: 'not_found' } as const;
+        if (plan.id !== input.aggregate.plan.id) {
+          return { kind: 'revision_conflict', actualRevision: plan.revision } as const;
+        }
         const duplicate = await transaction.onboardingPlanRevisionEvent.findFirst({
           where: { planId: plan.id, idempotencyKey: input.idempotencyKey },
         });
@@ -263,8 +277,13 @@ export class PrismaOnboardingRepository implements OnboardingRepository {
             createdAt: new Date(input.changedAt),
           },
         });
-        const updated = await transaction.onboardingPlan.updateMany({
-          where: { id: plan.id, ownerId: input.ownerId, revision: input.expectedPlanRevision },
+        await transaction.onboardingPlan.update({
+          where: {
+            id: plan.id,
+            ownerId: input.ownerId,
+            status: 'active',
+            revision: input.expectedPlanRevision,
+          },
           data: {
             definitionVersionId: input.aggregate.definition.id,
             title: input.aggregate.plan.title,
@@ -275,17 +294,6 @@ export class PrismaOnboardingRepository implements OnboardingRepository {
             revision: input.aggregate.plan.revision,
           },
         });
-        if (updated.count !== 1) {
-          const latest = await transaction.onboardingPlan.findUnique({
-            where: { id: plan.id },
-            select: { revision: true },
-          });
-          return {
-            kind: 'revision_conflict',
-            actualRevision: latest?.revision ?? plan.revision,
-          } as const;
-        }
-
         if (input.retiredTaskIds.length) {
           await transaction.onboardingTaskInstance.updateMany({
             where: { planId: plan.id, id: { in: input.retiredTaskIds }, retiredAt: null },
@@ -363,6 +371,9 @@ export class PrismaOnboardingRepository implements OnboardingRepository {
       if (!isUniqueConstraintError(error)) throw error;
       const aggregate = await this.getActive(input.sessionId, input.ownerId);
       if (!aggregate) return { kind: 'not_found' };
+      if (aggregate.plan.id !== input.aggregate.plan.id) {
+        return { kind: 'revision_conflict', actualRevision: aggregate.plan.revision };
+      }
       const duplicate = await this.db.onboardingPlanRevisionEvent.findFirst({
         where: { planId: aggregate.plan.id, idempotencyKey: input.idempotencyKey },
       });
@@ -429,14 +440,12 @@ export class PrismaOnboardingRepository implements OnboardingRepository {
 
   async cancelPlan(input: CancelOnboardingPlanInput): Promise<CancelOnboardingPlanResult> {
     return this.db.$transaction(async (transaction) => {
-      const plan = await transaction.onboardingPlan.findFirst({
-        where: { ownerId: input.ownerId, status: 'active' },
-        include: { taskInstances: { where: { retiredAt: null } } },
-      });
+      const plan = await lockActivePlan(transaction, input.ownerId);
       if (!plan) {
         const duplicate = await transaction.onboardingPlanRevisionEvent.findFirst({
           where: {
             ownerId: input.ownerId,
+            planId: input.planId,
             idempotencyKey: input.idempotencyKey,
             commandType: 'cancel_plan',
           },
@@ -445,11 +454,14 @@ export class PrismaOnboardingRepository implements OnboardingRepository {
           ? ({ kind: 'duplicate', planId: duplicate.planId } as const)
           : ({ kind: 'not_found' } as const);
       }
-      if (plan.revision !== input.expectedPlanRevision) {
+      if (plan.id !== input.planId || plan.revision !== input.expectedPlanRevision) {
         return { kind: 'revision_conflict', actualRevision: plan.revision } as const;
       }
+      const tasksRetired = await transaction.onboardingTaskInstance.count({
+        where: { planId: plan.id, retiredAt: null },
+      });
       await transaction.onboardingPlan.update({
-        where: { id: plan.id },
+        where: { id: plan.id, status: 'active', revision: input.expectedPlanRevision },
         data: {
           status: 'cancelled',
           cancelledAt: new Date(input.changedAt),
@@ -471,7 +483,7 @@ export class PrismaOnboardingRepository implements OnboardingRepository {
           contentHash: '',
           impact: toJson({
             tasksAdded: 0,
-            tasksRetired: plan.taskInstances.length,
+            tasksRetired,
             completedTasksRetained: 0,
             completedTasksReset: 0,
             destructive: true,

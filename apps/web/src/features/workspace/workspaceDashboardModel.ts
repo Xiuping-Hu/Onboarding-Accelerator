@@ -25,6 +25,8 @@ export interface WorkspaceTask extends StaticRoadmapTask {
   completedAt?: string;
   completedBy?: string;
   overdue: boolean;
+  lockedReason?: string;
+  recommended?: boolean;
 }
 
 export interface WorkspaceRoadmapStage extends Omit<StaticRoadmapStage, 'tasks'> {
@@ -33,6 +35,8 @@ export interface WorkspaceRoadmapStage extends Omit<StaticRoadmapStage, 'tasks'>
   completedAt?: string;
   completedTaskCount: number;
   totalTaskCount: number;
+  waivedTaskCount: number;
+  requiredOnly: boolean;
 }
 
 export type WorkspaceRoadmapState =
@@ -132,9 +136,7 @@ export function deriveWorkspaceRoadmap(
     versionNumber: onboarding.roadmap.versionNumber,
     title: onboarding.roadmap.title,
     sourceReferences: onboarding.roadmap.sourceReferences,
-    stages: onboarding.roadmap.stages.map((stage) =>
-      createStageProjection(stage, tasks, onboarding.userState.progress),
-    ),
+    stages: projectStages(onboarding, tasks),
   };
 }
 
@@ -180,13 +182,61 @@ export function deriveUpcomingTasks(
   if (onboarding.status === 'empty' || onboarding.userState.upcomingTasks.length === 0) {
     return { status: 'empty', items: [] };
   }
-  const items = joinRoadmapTasks(onboarding.roadmap.stages, onboarding.userState.upcomingTasks);
+  // The upcoming projection selects rows. Only the current task list supplies mutable state.
+  const upcoming = new Map(
+    onboarding.userState.upcomingTasks.map((task) => [task.taskInstanceId, task]),
+  );
+  // Resolve prerequisites against the entire applied plan before narrowing the display.
+  const items = deriveAllTasks(onboarding).filter((task) => {
+    const candidate = upcoming.get(task.taskInstanceId);
+    return (
+      candidate?.canonicalItemId === task.id &&
+      candidate.stableKey === task.stableKey &&
+      task.status !== 'completed' &&
+      task.status !== 'waived'
+    );
+  });
   return items.length > 0 ? { status: 'ready', items } : { status: 'empty', items: [] };
 }
 
 export function deriveAllTasks(onboarding: WorkspaceOnboardingState): WorkspaceTask[] {
   if (onboarding.status === 'empty') return [];
-  return joinRoadmapTasks(onboarding.roadmap.stages, onboarding.userState.tasks);
+  const tasks = joinRoadmapTasks(onboarding.roadmap.stages, onboarding.userState.tasks);
+  const stages = projectStages(onboarding, tasks);
+  const stagesById = new Map(stages.map((stage) => [stage.id, stage]));
+  const stagesByKey = new Map(stages.map((stage) => [stage.stableKey, stage]));
+  const tasksByKey = new Map(tasks.map((task) => [task.stableKey, task]));
+  const current = onboarding.userState.appliedVersionId === onboarding.roadmap.versionId;
+
+  function lockedReason(task: WorkspaceTask) {
+    if (!current) return 'Refresh the roadmap to see current task progress.';
+    const unavailable = 'Prerequisite details unavailable. Refresh the roadmap.';
+    for (const key of task.dependsOnTaskKeys) {
+      const required = tasksByKey.get(key);
+      if (!required) return unavailable;
+      if (!isSatisfied(required)) return `Complete “${required.title}” first.`;
+    }
+    const stage = stagesById.get(task.stageId);
+    if (!stage) return unavailable;
+    for (const key of stage.dependsOnStageKeys) {
+      const required = stagesByKey.get(key);
+      if (!required || required.status === 'status-unavailable') return unavailable;
+      if (required.status !== 'completed') return `Finish the “${required.title}” stage first.`;
+    }
+  }
+
+  // The join creates fresh rows in stage and task order. Never change the saved plan.
+  let suggested = false;
+  for (const task of tasks) {
+    if (isSatisfied(task)) continue;
+    const reason = lockedReason(task);
+    if (reason) task.lockedReason = reason;
+    else if (!suggested && task.status !== 'blocked') {
+      task.recommended = true;
+      suggested = true;
+    }
+  }
+  return tasks;
 }
 
 export function deriveWorkspaceResources(
@@ -256,22 +306,38 @@ function toWorkspaceTask(
   };
 }
 
+function isSatisfied(task: WorkspaceTask): boolean {
+  return task.status === 'completed' || task.status === 'waived';
+}
+
+function projectStages(
+  onboarding: Extract<WorkspaceOnboardingState, { status: 'ready' }>,
+  tasks: WorkspaceTask[],
+) {
+  const current = onboarding.userState.appliedVersionId === onboarding.roadmap.versionId;
+  const byId = new Map((current ? tasks : []).map((task) => [task.id, task]));
+  return onboarding.roadmap.stages.map((stage) =>
+    createStageProjection(stage, byId, onboarding.userState.progress),
+  );
+}
+
 function createStageProjection(
   stage: StaticRoadmapStage,
-  tasks: WorkspaceTask[],
+  tasks: ReadonlyMap<string, WorkspaceTask>,
   progress: OnboardingProgress,
 ): WorkspaceRoadmapStage {
-  const stageTasks = tasks.filter((task) => task.stageId === stage.id);
-  const completedTasks = stageTasks.filter(
-    (task) => task.status === 'completed' || task.status === 'waived',
-  );
+  // The static roadmap gates a stage on its required tasks, or all tasks if none are required.
+  const required = stage.tasks.filter((task) => task.required);
+  const targets = required.length ? required : stage.tasks;
+  const stageTasks = targets.flatMap((target) => tasks.get(target.id) ?? []);
+  const completedTasks = stageTasks.filter(isSatisfied);
   const dueDates = stageTasks.flatMap((task) => (task.dueAt ? [task.dueAt] : []));
   const completionDates = completedTasks.flatMap((task) =>
     task.completedAt ? [task.completedAt] : [],
   );
 
   let status: WorkspaceRoadmapStageStatus = 'upcoming';
-  if (stageTasks.length === 0) status = 'status-unavailable';
+  if (!targets.length || stageTasks.length !== targets.length) status = 'status-unavailable';
   else if (stageTasks.some((task) => task.overdue)) status = 'overdue';
   else if (completedTasks.length === stageTasks.length) status = 'completed';
   else if (
@@ -294,6 +360,8 @@ function createStageProjection(
       ? { completedAt: completionDates.sort().at(-1) }
       : {}),
     completedTaskCount: completedTasks.length,
-    totalTaskCount: stageTasks.length,
+    totalTaskCount: targets.length,
+    waivedTaskCount: completedTasks.filter((task) => task.status === 'waived').length,
+    requiredOnly: required.length > 0,
   };
 }

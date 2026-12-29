@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { Prisma } from '@/generated/prisma/client';
+import { isHobbyProfile } from '../deploymentProfile';
 import type { PrismaDatabase } from '../infrastructure/prisma/prismaTypes';
 import { enqueueStaticRoadmapRefreshForPublication } from '../modules/static-roadmap/publicationHook';
 import {
@@ -26,17 +27,21 @@ export interface CurrentSourceState {
 export async function ensureKnowledgeSource(
   db: PrismaDatabase,
   source: IngestionSource,
+  { preserveExisting = false }: { preserveExisting?: boolean } = {},
 ): Promise<void> {
   if ('$transaction' in db) {
-    await db.$transaction((transaction) => ensureKnowledgeSourceRecord(transaction, source));
+    await db.$transaction((transaction) =>
+      ensureKnowledgeSourceRecord(transaction, source, preserveExisting),
+    );
     return;
   }
-  await ensureKnowledgeSourceRecord(db, source);
+  await ensureKnowledgeSourceRecord(db, source, preserveExisting);
 }
 
 async function ensureKnowledgeSourceRecord(
   db: Prisma.TransactionClient,
   source: IngestionSource,
+  preserveExisting = false,
 ): Promise<void> {
   const connectorConfig = jsonValue({
     legacyKind: source.kind,
@@ -65,23 +70,38 @@ async function ensureKnowledgeSourceRecord(
       enabled: source.enabled !== false,
       validationConfig: jsonValue(source.validation ?? {}),
     },
-    update: {
-      uri: source.uri,
-      title: source.title ?? source.id,
-      owner: source.owner,
-      accessScope: source.accessScope,
-      refreshCadence: source.refreshCadence ?? 'manual',
-      connectorKind: source.connectorKind ?? defaultConnectorKind(source.kind),
-      connectorConfig,
-      allowedContentTypes: jsonValue(source.allowedContentTypes ?? []),
-      allowedTriggers: jsonValue(source.allowedTriggers ?? ['manual']),
-      credentialRef: source.credentialRef,
-      publicationPolicy: source.publicationPolicy ?? 'auto_after_validation',
-      enabled: source.enabled !== false,
-      validationConfig: jsonValue(source.validation ?? {}),
-      updatedAt: new Date(),
-    },
+    update: preserveExisting
+      ? {}
+      : {
+          uri: source.uri,
+          title: source.title ?? source.id,
+          owner: source.owner,
+          accessScope: source.accessScope,
+          refreshCadence: source.refreshCadence ?? 'manual',
+          connectorKind: source.connectorKind ?? defaultConnectorKind(source.kind),
+          connectorConfig,
+          allowedContentTypes: jsonValue(source.allowedContentTypes ?? []),
+          allowedTriggers: jsonValue(source.allowedTriggers ?? ['manual']),
+          credentialRef: source.credentialRef,
+          publicationPolicy: source.publicationPolicy ?? 'auto_after_validation',
+          enabled: source.enabled !== false,
+          validationConfig: jsonValue(source.validation ?? {}),
+          updatedAt: new Date(),
+        },
   });
+  if (
+    preserveExisting &&
+    (!stored.enabled ||
+      stored.accessScope !== source.accessScope ||
+      (stored.publicationPolicy === 'manual_review' &&
+        source.publicationPolicy !== 'manual_review') ||
+      (record(stored.validationConfig).requireManualReview === true &&
+        !source.validation?.requireManualReview))
+  ) {
+    throw new Error(
+      'Source authorization or review policy changed. Reload the source before retrying.',
+    );
+  }
   const roadmapConfig = staticRoadmapPublicationConfigFromEnv();
   if (
     roadmapConfig.enabled &&
@@ -151,7 +171,9 @@ export async function stageSourceVersion(
   manifest: CanonicalManifest,
   producingRunId?: string,
 ): Promise<string> {
-  await ensureKnowledgeSource(db, source);
+  // Registration and registry sync own settings. A slow fetch must not undo a later revocation.
+  if (isHobbyProfile()) await ensureKnowledgeSourceRecord(db, source, true);
+  else await ensureKnowledgeSource(db, source);
   const versionId = randomUUID();
   await db.knowledgeSourceVersion.create({
     data: {
@@ -197,63 +219,121 @@ export async function publishSourceVersion(
   validationSummary: Record<string, unknown>,
   runId?: string,
 ): Promise<void> {
+  await withLockedSource(db, sourceId, (transaction) =>
+    finalizeVersion(transaction, sourceId, sourceVersionId, validationSummary, {
+      action: 'publish',
+      runId,
+    }),
+  );
+}
+
+async function withLockedSource<T>(
+  db: PrismaDatabase,
+  sourceId: string,
+  work: (transaction: Prisma.TransactionClient) => Promise<T>,
+): Promise<T> {
+  const execute = async (transaction: Prisma.TransactionClient) => {
+    // Serialize changes to the active pointer, including publications from different runs.
+    const rows = await transaction.$queryRaw<Array<{ id: string }>>`
+      select id from knowledge_sources where id = ${sourceId} and enabled for update`;
+    if (!rows.length) throw new Error(`Knowledge source ${sourceId} is missing or disabled.`);
+    return work(transaction);
+  };
+  return '$transaction' in db ? db.$transaction(execute) : execute(db);
+}
+
+type VersionDecision =
+  | { action: 'publish'; runId?: string }
+  | { action: 'approve' | 'reject' | 'rollback'; runId: string };
+
+async function finalizeVersion(
+  transaction: Prisma.TransactionClient,
+  sourceId: string,
+  sourceVersionId: string,
+  validationSummary: Record<string, unknown>,
+  decision: VersionDecision,
+): Promise<void> {
+  const { action, runId } = decision;
+  const review = action === 'approve' || action === 'reject';
   const now = new Date();
-  // A retried publish for the same durable ingestion occurrence must replay the same outbox row.
-  // Rollback creates a fresh synthetic run, while direct/operator publications supply their own
-  // occurrence identity or intentionally receive a new one.
+  const summary = jsonValue(validationSummary);
+  const conflict = review
+    ? `Ingestion run ${runId} does not have a reviewable candidate.`
+    : `Source version ${sourceVersionId} is not eligible for ${action} on source ${sourceId}.`;
+  if (runId) {
+    // The preflight read can be stale. Approval and rejection consume the same pending decision.
+    const completed = await transaction.ingestionRun.updateMany({
+      where: {
+        id: runId,
+        sourceId,
+        candidateVersionId: sourceVersionId,
+        status: review ? 'requires_review' : 'running',
+      },
+      data: {
+        status: action === 'reject' ? 'cancelled' : 'succeeded',
+        validationSummary: summary,
+        completedAt: now,
+        leaseExpiresAt: null,
+        heartbeatAt: now,
+        updatedAt: now,
+      },
+    });
+    if (completed.count !== 1) throw new Error(conflict);
+  }
+
+  // Only the explicit rollback path may reactivate a historical version.
+  const changed = await transaction.knowledgeSourceVersion.updateMany({
+    where: {
+      id: sourceVersionId,
+      sourceId,
+      status: action === 'rollback' ? { in: ['published', 'superseded'] } : 'candidate',
+    },
+    data:
+      action === 'reject'
+        ? { status: 'rejected', rejectedAt: now, validationSummary: summary }
+        : { status: 'published', publishedAt: now, rejectedAt: null, validationSummary: summary },
+  });
+  if (changed.count !== 1) throw new Error(conflict);
+  if (action === 'reject') {
+    await transaction.ingestionRunEvent.create({
+      data: {
+        runId,
+        eventType: 'candidate_rejected',
+        reasonCode: 'review_rejected',
+        metadata: jsonValue({ reviewedBy: validationSummary.reviewedBy }),
+      },
+    });
+    return;
+  }
+
+  await transaction.knowledgeSourceVersion.updateMany({
+    where: { sourceId, id: { not: sourceVersionId }, status: 'published' },
+    data: { status: 'superseded' },
+  });
+  await transaction.knowledgeSource.update({
+    where: { id: sourceId },
+    data: { currentVersionId: sourceVersionId, lastSuccessfulRunAt: now, updatedAt: now },
+  });
+  // Each rollback has its own synthetic run and outbox identity.
   const publicationEventId = runId
     ? `ingestion:${runId}:${sourceVersionId}`
     : `publication:${randomUUID()}`;
-  await db.$transaction(async (transaction) => {
-    await transaction.knowledgeSourceVersion.updateMany({
-      where: { sourceId, id: { not: sourceVersionId }, status: 'published' },
-      data: { status: 'superseded' },
-    });
-    const published = await transaction.knowledgeSourceVersion.updateMany({
-      where: { id: sourceVersionId, sourceId },
+  await enqueueStaticRoadmapRefreshForPublication(transaction, {
+    sourceId,
+    sourceVersionId,
+    publicationEventId,
+    ingestionRunId: runId,
+  });
+  if (runId) {
+    await transaction.ingestionRunEvent.create({
       data: {
-        status: 'published',
-        publishedAt: now,
-        rejectedAt: null,
-        validationSummary: jsonValue(validationSummary),
+        runId,
+        eventType: 'version_published',
+        outputHash: sourceVersionId,
+        metadata: jsonValue({ ...validationSummary, publicationEventId }),
       },
     });
-    if (published.count !== 1) {
-      throw new Error(`Source version ${sourceVersionId} does not belong to source ${sourceId}.`);
-    }
-    await transaction.knowledgeSource.update({
-      where: { id: sourceId },
-      data: { currentVersionId: sourceVersionId, lastSuccessfulRunAt: now, updatedAt: now },
-    });
-    await enqueueStaticRoadmapRefreshForPublication(transaction, {
-      sourceId,
-      sourceVersionId,
-      publicationEventId,
-      ingestionRunId: runId,
-    });
-    if (runId) {
-      await transaction.ingestionRun.update({
-        where: { id: runId },
-        data: {
-          status: 'succeeded',
-          candidateVersionId: sourceVersionId,
-          validationSummary: jsonValue(validationSummary),
-          completedAt: now,
-          leaseExpiresAt: null,
-          heartbeatAt: now,
-          updatedAt: now,
-        },
-      });
-      await transaction.ingestionRunEvent.create({
-        data: {
-          runId,
-          eventType: 'version_published',
-          outputHash: sourceVersionId,
-          metadata: jsonValue({ ...validationSummary, publicationEventId }),
-        },
-      });
-    }
-  });
+  }
 }
 
 export async function holdSourceVersionForReview(
@@ -328,98 +408,74 @@ export async function reviewSourceVersion(
     reviewDecision: input.approve ? 'approved' : 'rejected',
     reviewedAt: new Date().toISOString(),
   };
-  if (input.approve) {
-    await publishSourceVersion(db, run.sourceId, run.candidateVersionId, summary, run.id);
-    return;
-  }
-
-  const now = new Date();
-  await db.$transaction(async (transaction) => {
-    await transaction.knowledgeSourceVersion.update({
-      where: { id: run.candidateVersionId as string },
-      data: {
-        status: 'rejected',
-        rejectedAt: now,
-        validationSummary: jsonValue(summary),
-      },
-    });
-    await transaction.ingestionRun.update({
-      where: { id: run.id },
-      data: {
-        status: 'cancelled',
-        validationSummary: jsonValue(summary),
-        completedAt: now,
-        updatedAt: now,
-      },
-    });
-    await transaction.ingestionRunEvent.create({
-      data: {
-        runId: run.id,
-        eventType: 'candidate_rejected',
-        reasonCode: 'review_rejected',
-        metadata: jsonValue({ reviewedBy: input.reviewedBy }),
-      },
-    });
-  });
+  const { sourceId, candidateVersionId } = run;
+  await withLockedSource(db, sourceId, (transaction) =>
+    finalizeVersion(transaction, sourceId, candidateVersionId, summary, {
+      action: input.approve ? 'approve' : 'reject',
+      runId: run.id,
+    }),
+  );
 }
 
 export async function rollbackSourceVersion(
   db: PrismaDatabase,
   input: { sourceId: string; sourceVersionId: string; actor: string; embeddingProfile: string },
 ): Promise<string> {
-  const version = await db.knowledgeSourceVersion.findFirst({
-    where: { id: input.sourceVersionId, sourceId: input.sourceId },
-    select: { id: true, status: true, validationSummary: true },
-  });
-  if (!version || !['published', 'superseded'].includes(version.status)) {
-    throw new Error(`Source version ${input.sourceVersionId} is not rollbackable.`);
-  }
-  const chunks = await db.knowledgeChunk.count({
-    where: { sourceVersionId: version.id, embeddingProfile: input.embeddingProfile },
-  });
-  if (!chunks) {
-    throw new Error(
-      `Source version ${input.sourceVersionId} has no chunks for ${input.embeddingProfile}.`,
+  return withLockedSource(db, input.sourceId, async (transaction) => {
+    const version = await transaction.knowledgeSourceVersion.findFirst({
+      where: { id: input.sourceVersionId, sourceId: input.sourceId },
+      select: { id: true, status: true, validationSummary: true },
+    });
+    if (!version || !['published', 'superseded'].includes(version.status)) {
+      throw new Error(`Source version ${input.sourceVersionId} is not rollbackable.`);
+    }
+    const chunks = await transaction.knowledgeChunk.count({
+      where: { sourceVersionId: version.id, embeddingProfile: input.embeddingProfile },
+    });
+    if (!chunks) {
+      throw new Error(
+        `Source version ${input.sourceVersionId} has no chunks for ${input.embeddingProfile}.`,
+      );
+    }
+    const run = await transaction.ingestionRun.create({
+      data: {
+        sourceId: input.sourceId,
+        triggerType: 'manual',
+        triggerRef: `rollback:${input.sourceVersionId}`,
+        requestedBy: input.actor,
+        idempotencyKey: `rollback:${input.sourceId}:${input.sourceVersionId}:${randomUUID()}`,
+        status: 'running',
+        attempt: 1,
+        startedAt: new Date(),
+        candidateVersionId: input.sourceVersionId,
+      },
+      select: { id: true },
+    });
+    await transaction.ingestionRunEvent.create({
+      data: {
+        runId: run.id,
+        eventType: 'rollback_requested',
+        metadata: jsonValue({
+          actor: input.actor,
+          sourceVersionId: input.sourceVersionId,
+          embeddingProfile: input.embeddingProfile,
+        }),
+      },
+    });
+    await finalizeVersion(
+      transaction,
+      input.sourceId,
+      input.sourceVersionId,
+      {
+        ...record(version.validationSummary),
+        rollback: true,
+        rollbackActor: input.actor,
+        rollbackAt: new Date().toISOString(),
+      },
+      { action: 'rollback', runId: run.id },
     );
-  }
-  const run = await db.ingestionRun.create({
-    data: {
-      sourceId: input.sourceId,
-      triggerType: 'manual',
-      triggerRef: `rollback:${input.sourceVersionId}`,
-      requestedBy: input.actor,
-      idempotencyKey: `rollback:${input.sourceId}:${input.sourceVersionId}:${randomUUID()}`,
-      status: 'running',
-      attempt: 1,
-      startedAt: new Date(),
-      candidateVersionId: input.sourceVersionId,
-    },
-    select: { id: true },
+    return run.id;
   });
-  await db.ingestionRunEvent.create({
-    data: {
-      runId: run.id,
-      eventType: 'rollback_requested',
-      metadata: jsonValue({
-        actor: input.actor,
-        sourceVersionId: input.sourceVersionId,
-        embeddingProfile: input.embeddingProfile,
-      }),
-    },
-  });
-  await publishSourceVersion(
-    db,
-    input.sourceId,
-    input.sourceVersionId,
-    {
-      ...record(version.validationSummary),
-      rollback: true,
-      rollbackActor: input.actor,
-      rollbackAt: new Date().toISOString(),
-    },
-    run.id,
-  );
-  return run.id;
 }
 
 // Compatibility helper retained for callers that only need a version identifier. New ingestion

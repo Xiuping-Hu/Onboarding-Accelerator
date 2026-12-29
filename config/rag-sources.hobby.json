@@ -1,0 +1,16 @@
+{
+  "sources": [
+    {
+      "id": "hobby-handbook",
+      "kind": "document",
+      "connectorKind": "local_artifact",
+      "uri": "kb://hobby-handbook",
+      "path": "config/hobby-handbook.md",
+      "title": "Demo library handbook",
+      "owner": "Demo library",
+      "accessScope": "all_users",
+      "allowedTriggers": ["manual"],
+      "publicationPolicy": "manual_review"
+    }
+  ]
+}

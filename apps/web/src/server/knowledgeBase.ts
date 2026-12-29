@@ -24,7 +24,7 @@ const seedKnowledge: SourceProvenance[] = [
     id: 'first-week',
     title: 'First week checklist',
     excerpt:
-      'New hires should confirm account access, meet their manager, review team rituals, and complete required training.',
+      'In their first week, new hires should confirm account access, meet their manager, review team rituals, and complete required training.',
     uri: 'kb://first-week',
     sourceType: 'knowledge_base',
   },
@@ -50,15 +50,38 @@ export function findSeedKnowledgeSource(sourceId: string): SourceProvenance | un
   return seedKnowledge.find((source) => source.id === sourceId);
 }
 
+export function listSeedKnowledgeIds(): string[] {
+  return seedKnowledge.map((source) => source.id);
+}
+
+const stopWords = new Set(
+  'a an and are as at by can do find for from how i in is it my new of on once or questions should that the their this to what where which who with'.split(
+    ' ',
+  ),
+);
+
+function normalizeText(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim()
+    .replace(/\bhuman resources\b/g, 'hr');
+}
+
 export async function retrieveKnowledge(question: string): Promise<RetrievalResult[]> {
-  const normalizedQuestion = question.toLowerCase();
-  const terms = normalizedQuestion.split(/[^a-z0-9]+/).filter(Boolean);
+  const normalizedQuestion = normalizeText(question);
+  const terms = [...new Set(normalizedQuestion.split(' '))].filter(
+    (term) => term && !stopWords.has(term),
+  );
+  if (!terms.length) return [];
 
   return seedKnowledge
-    .map((source) => {
-      const haystack = `${source.title} ${source.excerpt}`.toLowerCase();
-      const termMatches = terms.filter((term) => haystack.includes(term)).length;
-      const titleMatch = normalizedQuestion.includes(source.title.toLowerCase());
+    .flatMap((source) => {
+      const words = new Set(normalizeText(`${source.title} ${source.excerpt}`).split(' '));
+      const termMatches = terms.filter((term) => words.has(term)).length;
+      if (!termMatches) return [];
+
+      const titleMatch = ` ${normalizedQuestion} `.includes(` ${normalizeText(source.title)} `);
       const score = Math.min(0.95, (titleMatch ? 0.55 : 0.15) + termMatches * 0.12);
 
       return {

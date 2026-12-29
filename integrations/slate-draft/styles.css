@@ -1,0 +1,114 @@
+.oa-draft {
+  --draft-ink: #20243b;
+  --draft-muted: #59617a;
+  --draft-accent: #4338ca;
+  --draft-border: #d8ddea;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.75rem;
+  padding: 1rem;
+  border: 1px solid var(--draft-border);
+  border-radius: 0.875rem;
+  background: #fff;
+  color: var(--draft-ink);
+  font:
+    1rem/1.55 system-ui,
+    sans-serif;
+}
+
+.oa-draft [role='toolbar'],
+.oa-draft-hint {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.375rem;
+}
+
+.oa-draft button {
+  min-height: 2.25rem;
+  padding: 0.375rem 0.75rem;
+  font:
+    500 0.875rem/1.4 system-ui,
+    sans-serif;
+  color: inherit;
+  background: #fff;
+  border: 1px solid var(--draft-border);
+  border-radius: 0.5rem;
+  cursor: pointer;
+}
+.oa-draft button[data-action='bold'] {
+  font-weight: 750;
+}
+.oa-draft button[data-action='italic'] {
+  font-style: italic;
+}
+.oa-draft button[aria-pressed='true'] {
+  color: var(--draft-accent);
+  border-color: currentColor;
+  background: #eef2ff;
+  box-shadow: inset 0 -2px currentColor;
+}
+.oa-draft .oa-draft-confirm {
+  justify-self: end;
+  color: #fff;
+  background: var(--draft-accent);
+  border-color: var(--draft-accent);
+  font-weight: 650;
+}
+.oa-draft button:disabled,
+.oa-draft button[aria-disabled='true'] {
+  color: var(--draft-muted);
+  background: #f4f5f8;
+  border-color: var(--draft-border);
+  cursor: not-allowed;
+}
+.oa-draft button:enabled:not([aria-disabled='true']):hover {
+  border-color: var(--draft-accent);
+  text-decoration: underline;
+}
+.oa-draft .oa-draft-input {
+  min-height: 7rem;
+  max-height: 20rem;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  padding: 0.875rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--draft-border);
+}
+.oa-draft .oa-draft-input:focus,
+.oa-draft button:focus-visible {
+  outline: 3px solid var(--draft-accent);
+  outline-offset: 2px;
+}
+.oa-draft-hint {
+  justify-content: space-between;
+  font-size: 0.8125rem;
+  color: var(--draft-muted);
+  font-variant-numeric: tabular-nums;
+}
+.oa-draft-warning {
+  color: #992719;
+  font-size: 0.875rem;
+}
+.oa-draft-warning:empty {
+  margin-bottom: -0.75rem;
+}
+.oa-draft-demo {
+  max-width: 42rem;
+  margin: 2rem auto;
+  display: grid;
+  gap: 1rem;
+  font:
+    500 1rem/1.5 system-ui,
+    sans-serif;
+}
+.oa-draft-demo textarea {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  margin-top: 0.5rem;
+  padding: 0.875rem;
+  border: 1px solid #d8ddea;
+  border-radius: 0.5rem;
+  font: inherit;
+}

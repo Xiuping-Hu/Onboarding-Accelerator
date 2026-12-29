@@ -8,6 +8,7 @@ import type {
   UserRoadmapTaskState,
 } from '@onboarding/shared';
 import { Prisma, type PrismaClient } from '@/generated/prisma/client';
+import { isHobbyProfile } from '../../deploymentProfile';
 import type { EmbeddingProvider } from '../../embeddingService';
 import { formatVector } from '../../pgvectorKnowledgeBase';
 import {
@@ -93,6 +94,7 @@ export class StaticRoadmapPrismaRepository {
   }
 
   async bootstrap(requestId: string): Promise<EnqueueStaticRoadmapResult> {
+    if (isHobbyProfile()) return { kind: 'ignored' };
     if (!requestId.trim())
       throw new StaticRoadmapValidationError('A bootstrap request ID is required.');
     let result: EnqueueStaticRoadmapResult;
@@ -170,7 +172,7 @@ export class StaticRoadmapPrismaRepository {
   }
 
   async claimNextRefresh(workerId: string): Promise<ClaimedRefreshJob | null> {
-    if (!this.config.enabled || !this.config.refreshClaimsEnabled) return null;
+    if (isHobbyProfile() || !this.config.enabled || !this.config.refreshClaimsEnabled) return null;
     const now = new Date();
     const leaseExpiresAt = new Date(now.getTime() + this.config.leaseMs);
     return this.db.$transaction(async (transaction) => {
@@ -1114,7 +1116,8 @@ export class StaticRoadmapPrismaRepository {
         });
         if (plans.length > 1) return structuredClone(STATIC_ROADMAP_EMPTY_STATE);
         const plan = plans[0];
-        if (root.currentVersionId && plan?.appliedVersionId !== root.currentVersionId) {
+        const hobby = isHobbyProfile();
+        if (!hobby && root.currentVersionId && plan?.appliedVersionId !== root.currentVersionId) {
           const [user, version] = await Promise.all([
             transaction.user.findUnique({
               where: { id: ownerId },
@@ -1221,12 +1224,26 @@ export class StaticRoadmapPrismaRepository {
             versionNumber: true,
             title: true,
             stages: true,
+            sourceVersionId: true,
             sourceReferences: true,
             inputDescriptor: true,
           },
         });
         if (version?.roadmapId !== root.id || version.versionNumber === null) {
           return structuredClone(STATIC_ROADMAP_EMPTY_STATE);
+        }
+        if (hobby) {
+          const approved =
+            version.sourceVersionId &&
+            (await transaction.knowledgeSourceVersion.findFirst({
+              where: {
+                id: version.sourceVersionId,
+                sourceId: this.config.authoritativeSourceId,
+                source: { enabled: true, accessScope: 'all_users' },
+              },
+              select: { id: true },
+            }));
+          if (!approved) return structuredClone(STATIC_ROADMAP_EMPTY_STATE);
         }
         const stages = cloneJson(version.stages) as unknown as CanonicalStaticRoadmapStage[];
         const canonicalIdentity = new Map(
@@ -1507,26 +1524,25 @@ export class StaticRoadmapPrismaRepository {
         });
         const plan = plans.length === 1 ? plans[0] : undefined;
         if (!plan?.roadmapId || !plan.appliedVersionId) return null;
-        const [root, version, source] = await Promise.all([
-          transaction.onboardingRoadmap.findUnique({
-            where: { id: plan.roadmapId },
-            select: { suspendedAt: true },
-          }),
-          transaction.onboardingJourneyVersion.findUnique({
-            where: { id: plan.appliedVersionId },
-            select: {
-              roadmapId: true,
-              generationJobId: true,
-              sourceVersionId: true,
-              evidenceHash: true,
-              sourceReferences: true,
-            },
-          }),
-          transaction.knowledgeSource.findUnique({
-            where: { id: this.config.authoritativeSourceId },
-            select: { enabled: true, accessScope: true },
-          }),
-        ]);
+        // These reads share one PostgreSQL client and the same repeatable-read snapshot.
+        const root = await transaction.onboardingRoadmap.findUnique({
+          where: { id: plan.roadmapId },
+          select: { suspendedAt: true },
+        });
+        const version = await transaction.onboardingJourneyVersion.findUnique({
+          where: { id: plan.appliedVersionId },
+          select: {
+            roadmapId: true,
+            generationJobId: true,
+            sourceVersionId: true,
+            evidenceHash: true,
+            sourceReferences: true,
+          },
+        });
+        const source = await transaction.knowledgeSource.findUnique({
+          where: { id: this.config.authoritativeSourceId },
+          select: { enabled: true, accessScope: true },
+        });
         if (
           !root ||
           root.suspendedAt ||
@@ -1542,28 +1558,26 @@ export class StaticRoadmapPrismaRepository {
           cloneJson(version.sourceReferences) as unknown as SourceReference[]
         ).some((reference) => reference.id === evidenceId);
         if (!authorized) return null;
-        const [sourceVersion, job, pin] = await Promise.all([
-          transaction.knowledgeSourceVersion.findUnique({
-            where: { id: version.sourceVersionId },
-            select: { sourceId: true },
-          }),
-          transaction.onboardingRoadmapRefreshJob.findUnique({
-            where: { id: version.generationJobId },
-            select: {
-              sourceId: true,
-              sourceVersionId: true,
-              evidenceBundle: true,
-              evidenceBundleHash: true,
-            },
-          }),
-          transaction.onboardingRoadmapEvidencePin.findFirst({
-            where: {
-              canonicalVersionId: plan.appliedVersionId,
-              sourceVersionId: version.sourceVersionId,
-            },
-            select: { evidenceBundleHash: true },
-          }),
-        ]);
+        const sourceVersion = await transaction.knowledgeSourceVersion.findUnique({
+          where: { id: version.sourceVersionId },
+          select: { sourceId: true },
+        });
+        const job = await transaction.onboardingRoadmapRefreshJob.findUnique({
+          where: { id: version.generationJobId },
+          select: {
+            sourceId: true,
+            sourceVersionId: true,
+            evidenceBundle: true,
+            evidenceBundleHash: true,
+          },
+        });
+        const pin = await transaction.onboardingRoadmapEvidencePin.findFirst({
+          where: {
+            canonicalVersionId: plan.appliedVersionId,
+            sourceVersionId: version.sourceVersionId,
+          },
+          select: { evidenceBundleHash: true },
+        });
         if (
           sourceVersion?.sourceId !== this.config.authoritativeSourceId ||
           job?.sourceId !== this.config.authoritativeSourceId ||
@@ -1691,6 +1705,7 @@ export class StaticRoadmapPrismaRepository {
     superseded: number;
   }> {
     const totals = { processed: 0, applied: 0, retryable: 0, failed: 0, superseded: 0 };
+    if (isHobbyProfile()) return totals;
     while (totals.processed < limit) {
       const sync = await this.claimNextUserSync(workerId);
       if (!sync) break;

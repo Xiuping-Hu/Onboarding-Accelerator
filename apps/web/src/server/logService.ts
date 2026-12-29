@@ -10,6 +10,8 @@ import type {
   LogSummaryResponse,
 } from '@onboarding/shared';
 import type { AiFailure } from './core/errors/aiFailure';
+import type { RetrievalMetric } from './modules/rag/rag.service';
+import type { AnswerCacheMetric } from './modules/assistant/answerCache';
 
 export interface RequestLogInput {
   requestId?: string;
@@ -52,12 +54,18 @@ export interface LogService {
   recordAiUsage(input: AiUsageLogInput): Promise<void>;
   recordError(input: ErrorLogInput): Promise<void>;
   recordAiFailure(input: AiFailureLogInput): Promise<void>;
+  recordRetrieval(input: RetrievalMetric): Promise<void>;
+  recordAnswerCache(input: AnswerCacheMetric): Promise<void>;
   summarize(): Promise<LogSummaryResponse>;
   listRecent(limit?: number): Promise<LogEventsResponse>;
 }
 
 type PublicLogEvent = RequestLogEvent | AiUsageLogEvent | ErrorLogEvent;
-type LogEvent = PublicLogEvent | AiFailureLogEvent;
+type LogEvent =
+  | PublicLogEvent
+  | AiFailureLogEvent
+  | ReturnType<typeof createRetrievalLogEvent>
+  | NonNullable<ReturnType<typeof createAnswerCacheEvent>>;
 
 type BaseLogEvent = Pick<LogEventRecord, 'id' | 'timestamp' | 'level'>;
 
@@ -117,6 +125,15 @@ export class FileLogService implements LogService {
     // TODO(admin): Replace the server-only AI failure sink with the protected admin repository
     // and admin issue view when the admin backend is implemented.
     await this.append(createAiFailureLogEvent(input));
+  }
+
+  async recordRetrieval(input: RetrievalMetric): Promise<void> {
+    await this.append(createRetrievalLogEvent(input));
+  }
+
+  async recordAnswerCache(input: AnswerCacheMetric): Promise<void> {
+    const event = createAnswerCacheEvent(input);
+    if (event) await this.append(event);
   }
 
   async summarize(): Promise<LogSummaryResponse> {
@@ -201,6 +218,10 @@ export class NoopLogService implements LogService {
 
   async recordAiFailure(_input: AiFailureLogInput): Promise<void> {}
 
+  async recordRetrieval(_input: RetrievalMetric): Promise<void> {}
+
+  async recordAnswerCache(_input: AnswerCacheMetric): Promise<void> {}
+
   async summarize(): Promise<LogSummaryResponse> {
     return createEmptySummary();
   }
@@ -227,6 +248,15 @@ export class ConsoleLogService implements LogService {
     console.error(JSON.stringify(createAiFailureLogEvent(input)));
   }
 
+  async recordRetrieval(input: RetrievalMetric): Promise<void> {
+    console.info(JSON.stringify(createRetrievalLogEvent(input)));
+  }
+
+  async recordAnswerCache(input: AnswerCacheMetric): Promise<void> {
+    const event = createAnswerCacheEvent(input);
+    if (event) console.info(JSON.stringify(event));
+  }
+
   async summarize(): Promise<LogSummaryResponse> {
     return createEmptySummary();
   }
@@ -243,6 +273,56 @@ function createBaseEvent<TLevel extends BaseLogEvent['level']>(
     id: randomUUID(),
     timestamp: new Date().toISOString(),
     level,
+  };
+}
+
+// Project only operational measurements. Query, scope, source and user details stay private.
+function createAnswerCacheEvent(input: AnswerCacheMetric) {
+  const { operation, cacheStatus, status, durationMs, retrieval } = input;
+  const decisions = ['hit', 'miss', 'coalesced', 'bypass'];
+  if (!['ask', 'chat'].includes(operation) || !decisions.includes(cacheStatus)) return;
+  if (status !== undefined || retrieval !== undefined) {
+    if (
+      (status !== 'completed' && status !== 'failed') ||
+      durationMs === undefined ||
+      !Number.isSafeInteger(durationMs) ||
+      durationMs < 0
+    )
+      return;
+    if (
+      retrieval !== undefined &&
+      (!retrieval ||
+        !Number.isSafeInteger(retrieval.durationMs) ||
+        retrieval.durationMs < 0 ||
+        ![...decisions, 'failed', 'mixed', 'none', 'unknown'].includes(retrieval.vectorCacheStatus))
+    )
+      return;
+  }
+  return {
+    ...createBaseEvent('info'),
+    type: 'answer_cache' as const,
+    operation,
+    cacheStatus,
+    status,
+    durationMs: status === undefined ? undefined : durationMs,
+    retrieval: retrieval && {
+      durationMs: retrieval.durationMs,
+      vectorCacheStatus: retrieval.vectorCacheStatus,
+    },
+  };
+}
+
+function createRetrievalLogEvent(input: RetrievalMetric) {
+  return {
+    ...createBaseEvent('info'),
+    type: 'retrieval' as const,
+    tool: input.tool,
+    status: input.status,
+    cacheStatus: input.cacheStatus,
+    cacheHit: input.cacheHit,
+    sourceCount: input.sourceCount,
+    similarityScores: input.similarityScores.filter(Number.isFinite),
+    durationMs: input.durationMs,
   };
 }
 
@@ -310,7 +390,7 @@ function toPublicLogEvent(event: PublicLogEvent): LogEventRecord {
 }
 
 function isPublicLogEvent(event: LogEvent): event is PublicLogEvent {
-  return event.type !== 'ai_failure';
+  return event.type === 'request' || event.type === 'ai_usage' || event.type === 'error';
 }
 
 function isNotFoundError(error: unknown): boolean {

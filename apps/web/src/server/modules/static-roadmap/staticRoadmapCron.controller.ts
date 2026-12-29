@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Controller } from '../../core/http/controller';
 import { httpResult } from '../../core/http/httpResult';
+import { isHobbyProfile } from '../../deploymentProfile';
 import { authorizeVercelCron } from '../../ragIngestion/vercelCron';
 import type { StaticRoadmapService } from './service';
 import type { EnqueueStaticRoadmapResult } from './types';
@@ -29,6 +30,9 @@ export function createStaticRoadmapCronController(input: {
       return httpResult.json({ ok: false, error: 'Unauthorized.' }, 401, {
         'cache-control': 'no-store',
       });
+    }
+    if (isHobbyProfile()) {
+      return httpResult.json({ ok: true, skipped: 'hobby' }, 200, { 'cache-control': 'no-store' });
     }
     if (!input.enabled || !input.service) {
       return httpResult.json({ ok: false, error: 'Static roadmap generation is disabled.' }, 503, {

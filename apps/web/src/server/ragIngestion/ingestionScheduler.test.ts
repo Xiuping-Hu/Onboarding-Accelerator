@@ -118,7 +118,7 @@ void test('source synchronization queues one initial run and preserves an unchan
   assert.ok(scheduleUpdates.every((update) => !('nextRunAt' in update)));
 });
 
-void test('source synchronization retries a failed initial run exactly once', async () => {
+void test('source sync pauses failed initial runs on Hobby and retries only once on standard', async () => {
   const initialKey = initialScheduledIdempotencyKey('tax-consulting-sharepoint');
   const retryKey = initialScheduledRetryIdempotencyKey(
     'tax-consulting-sharepoint',
@@ -166,6 +166,16 @@ void test('source synchronization retries a failed initial run exactly once', as
     ],
   };
 
+  const previous = process.env.DEPLOYMENT_PROFILE;
+  try {
+    process.env.DEPLOYMENT_PROFILE = 'hobby';
+    const paused = await synchronizeSourceRegistry(database, registry);
+    assert.equal(paused.initialRetryRunCount, 0);
+    assert.equal(createdRuns.has(retryKey), false);
+  } finally {
+    if (previous === undefined) delete process.env.DEPLOYMENT_PROFILE;
+    else process.env.DEPLOYMENT_PROFILE = previous;
+  }
   const first = await synchronizeSourceRegistry(database, registry);
   const second = await synchronizeSourceRegistry(database, registry);
 

@@ -1,0 +1,26 @@
+{"id":"bicycle","expect":"hit","question":"Where are bicycle locker keys issued?","edition":"arrival","sectionKey":"collection-0","answer":"Cedar kiosk"}
+{"id":"visitor","expect":"hit","question":"Where can I collect visitor badges?","edition":"arrival","sectionKey":"collection-1","answer":"Willow counter"}
+{"id":"drill","expect":"hit","question":"Where should we assemble during a fire drill?","edition":"arrival","sectionKey":"evacuation-2","answer":"blue sundial in the courtyard"}
+{"id":"mfa","expect":"hit","question":"Which app do I need for MFA?","edition":"accounts","sectionKey":"authentication-0","answer":"Beacon app"}
+{"id":"enrol","expect":"hit","question":"How do I enrol in multi factor authentication?","edition":"accounts","sectionKey":"authentication-0","answer":"scan the square symbol in the Beacon app"}
+{"id":"vpn","expect":"hit","question":"VPN profile?","edition":"accounts","sectionKey":"remote-work-1","answer":"Northwind profile"}
+{"id":"reset","expect":"hit","question":"What do I need to reset a forgotten password?","edition":"accounts","sectionKey":"password-reset-2","answer":"recovery card"}
+{"id":"lost","expect":"hit","question":"My tablet is missing. What should I do first?","edition":"accounts","sectionKey":"lost-devices-3","answer":"call extension 420 first"}
+{"id":"train","expect":"hit","question":"When should I upload train receipts?","edition":"travel","sectionKey":"receipts-0","answer":"within seven days"}
+{"id":"mileage","expect":"hit","question":"What should I attach for mileage claims?","edition":"travel","sectionKey":"mileage-1","answer":"a route sketch and both odometer readings"}
+{"id":"shuttle","expect":"hit","question":"When does the airport shuttle depart?","edition":"travel","sectionKey":"shuttle-2","answer":"every weekday at 08:15"}
+{"id":"laptop","expect":"hit","question":"Where can I pick up my laptop?","edition":"equipment","sectionKey":"handover-0","answer":"Pine room"}
+{"id":"charger","expect":"hit","question":"Where do I return loan chargers?","edition":"equipment","sectionKey":"returns-1","answer":"cabinet 12"}
+{"id":"pairing","expect":"hit","reader":"lead","question":"Where do I record apprentice pairing decisions?","edition":"leads","sectionKey":"mentoring-0","answer":"Fern register"}
+{"id":"overrides","expect":"hit","reader":"lead","question":"Who reviews procurement overrides?","edition":"leads","sectionKey":"purchasing-1","answer":"Amber panel"}
+{"id":"missing","expect":"empty","question":"Are dental implants covered?"}
+{"id":"template","expect":"empty","question":"How much is the freight stipend?"}
+{"id":"pairing-private","expect":"restricted","ref":"pairing"}
+{"id":"overrides-private","expect":"restricted","ref":"overrides"}
+{"id":"laptop-revised","expect":"hit","phase":"revised","question":"Where can I pick up my laptop?","edition":"equipment-revised","sectionKey":"handover-0","answer":"Birch room"}
+{"id":"charger-revised","expect":"hit","phase":"revised","question":"Where do I return loan chargers?","edition":"equipment-revised","sectionKey":"returns-1","answer":"cabinet 34"}
+{"id":"old-link","expect":"superseded","phase":"revised","ref":"laptop"}
+{"id":"mismatched-link","expect":"wrong-version","phase":"revised","ref":"laptop-revised","versionFrom":"visitor"}
+{"id":"shuttle-removed","expect":"withdrawn","phase":"withdrawn","ref":"shuttle"}
+{"id":"mileage-removed","expect":"withdrawn","phase":"withdrawn","ref":"mileage"}
+{"id":"reset-still-visible","expect":"hit","phase":"withdrawn","question":"What do I need to reset a forgotten password?","edition":"accounts","sectionKey":"password-reset-2","answer":"recovery card"}

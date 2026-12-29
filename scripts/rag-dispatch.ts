@@ -1,7 +1,8 @@
 import { dispatchDueSchedules } from '../apps/web/src/server/ragIngestion/ingestionScheduler';
 import { createRagRuntime } from './rag-runtime';
+import { prepareIngestionCommand } from './rag-registry-options';
 
-process.env.AUTH_DISABLED ??= 'true';
+prepareIngestionCommand();
 
 const runtime = createRagRuntime({ requireEmbeddings: false });
 try {
