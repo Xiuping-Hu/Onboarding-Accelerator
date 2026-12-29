@@ -261,6 +261,17 @@ test('Hobby ingestion commands share the database budget and respect registered 
             AUTH_MICROSOFT_REDIRECT_URI: 'https://example.invalid/test',
           };
           const priorRuns = await db.ingestionRun.count();
+          const readOnly = { ...production, HOBBY_EXISTING_INDEX_ONLY: 'true' };
+          const originalSources = await db.knowledgeSource.findMany({ orderBy: { id: 'asc' } });
+          const skipped = await cli('schedules-sync', [], readOnly);
+          assert.equal(JSON.parse(skipped.stdout).skipped, 'existing_index_only');
+          assert.deepEqual(
+            await db.knowledgeSource.findMany({ orderBy: { id: 'asc' } }),
+            originalSources,
+          );
+          await assert.rejects(cli('worker', [], readOnly), /HOBBY_EXISTING_INDEX_ONLY/);
+          await assert.rejects(cli('dispatch', [], readOnly), /HOBBY_EXISTING_INDEX_ONLY/);
+          assert.equal(await db.ingestionRun.count(), priorRuns);
           const sync = await cli('schedules-sync', [], production);
           const report = JSON.parse(sync.stdout);
           assert.equal(report.sourceCount, 1);

@@ -1,5 +1,6 @@
 import type { Controller } from '../../core/http/controller';
 import { httpResult } from '../../core/http/httpResult';
+import { existingIndexOnly } from '../../deploymentProfile';
 import { createRagRuntime } from '../../ragIngestion/runtime';
 import { reserveHobbyAction } from '../../hobbyBudget';
 import { authorizeVercelCron, runVercelCronHeartbeat } from '../../ragIngestion/vercelCron';
@@ -13,6 +14,7 @@ export function createRagIngestionCronController() {
     if (authorization === 'unauthorized') {
       return noStore({ ok: false, error: 'Unauthorized.' }, 401);
     }
+    if (existingIndexOnly()) return noStore({ ok: true, skipped: 'existing_index_only' });
 
     // Keep the shared database client alive so warm serverless invocations can reuse its pool.
     const ragRuntime = createRagRuntime();

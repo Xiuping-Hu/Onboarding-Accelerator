@@ -10,12 +10,14 @@ const controlledEnvironment = [
   'DEPLOYMENT_PROFILE',
   'EMBEDDING_PROFILE',
   'EMBEDDING_PROVIDER',
+  'HOBBY_EXISTING_INDEX_ONLY',
   'MASTRA_RAG_WORKFLOW_ENABLED',
   'MASTRA_STORAGE_SCHEMA',
   'NODE_ENV',
   'OPENAI_API_KEY',
   'RAG_INPUT_ADAPTERS_ENABLED',
   'RAG_KNOWLEDGE_MAP_ENABLED',
+  'RAG_SEED_KNOWLEDGE_ENABLED',
   'RAG_VECTOR_ENABLED',
   'RAG_VECTOR_MIN_SCORE',
   'RAG_CACHE_MAX_ENTRIES',
@@ -52,6 +54,27 @@ void test('Hobby ignores cloud credentials and embedding overrides while keeping
     assert.equal(config.staticRoadmapEnabled, true);
     assert.equal(config.staticRoadmapRefreshClaimsEnabled, false);
     assert.equal(config.staticRoadmapBootstrapRequestId, undefined);
+  });
+});
+
+void test('existing-index mode selects PostgreSQL, disallows seed content and fails closed', () => {
+  withTestEnvironment(() => {
+    Object.assign(process.env, {
+      DEPLOYMENT_PROFILE: 'hobby',
+      HOBBY_EXISTING_INDEX_ONLY: 'true',
+      RAG_SEED_KNOWLEDGE_ENABLED: 'true',
+    });
+    assert.throws(loadConfig, /DATABASE_URL/);
+    process.env.DATABASE_URL = 'postgres://example.invalid/test';
+    const config = loadConfig();
+    assert.equal(config.sessionStore, 'postgres');
+    assert.equal(config.ragVectorEnabled, true);
+    assert.equal(config.ragSeedKnowledgeEnabled, false);
+    process.env.HOBBY_EXISTING_INDEX_ONLY = 'yes';
+    assert.throws(loadConfig, /HOBBY_EXISTING_INDEX_ONLY/);
+    process.env.DEPLOYMENT_PROFILE = 'standard';
+    process.env.HOBBY_EXISTING_INDEX_ONLY = 'true';
+    assert.throws(loadConfig, /HOBBY_EXISTING_INDEX_ONLY/);
   });
 });
 
@@ -131,6 +154,7 @@ function withTestEnvironment(run: () => void): void {
     STATIC_ROADMAP_ENABLED: 'false',
   });
   delete process.env.DATABASE_URL;
+  delete process.env.HOBBY_EXISTING_INDEX_ONLY;
   try {
     run();
   } finally {

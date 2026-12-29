@@ -1,7 +1,9 @@
 import { resolve } from 'node:path';
-import { isHobbyProfile } from '../apps/web/src/server/deploymentProfile';
+import { existingIndexOnly, isHobbyProfile } from '../apps/web/src/server/deploymentProfile';
 
 export function prepareIngestionCommand() {
+  if (existingIndexOnly())
+    throw new Error('HOBBY_EXISTING_INDEX_ONLY prohibits changes to the index.');
   const hobby = isHobbyProfile();
   const production =
     process.env.NODE_ENV === 'production' || process.env.VERCEL_ENV === 'production';

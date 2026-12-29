@@ -1,14 +1,20 @@
 import assert from 'node:assert/strict';
-import { after, before, beforeEach, test } from 'node:test';
+import { after, before, beforeEach, test, type TestContext } from 'node:test';
 import { PGlite } from '@electric-sql/pglite';
 import { vector } from '@electric-sql/pglite/vector';
 import type { Prisma } from '@/generated/prisma/client';
+import { localHashEmbeddingProfile } from './embeddingProfile';
 import { LocalHashEmbeddingService } from './embeddingService';
+import { ExcerptAnswerProvider } from './infrastructure/ai/excerptAnswerProvider';
 import type { PrismaDatabase } from './infrastructure/prisma/prismaTypes';
+import { NoopLogService } from './logService';
+import { AskService } from './modules/ask/ask.service';
 import { RagService, type RetrievalMetric } from './modules/rag/rag.service';
 import { PgvectorKnowledgeBase } from './pgvectorKnowledgeBase';
 import { chunkDocument } from './ragIngestion/chunker';
 import { embedKnowledgeChunks, writeKnowledgeChunks } from './ragIngestion/knowledgeChunkWriter';
+import { InMemorySessionRepository } from './sessionRepository';
+import { SourceLinkService } from './sourceLinkService';
 
 const pg = new PGlite({ extensions: { vector } });
 const profile = 'openai:test';
@@ -21,11 +27,14 @@ before(async () => {
       id text primary key, current_version_id text, enabled boolean not null default true,
       access_scope text not null default 'all_users', updated_at timestamptz not null default now()
     );
+    create table knowledge_source_versions (
+      id text primary key, source_id text not null, status text not null
+    );
     create table knowledge_chunks (
       id text not null, embedding_profile text not null default 'openai:test',
       source_id text, source_version_id text, section_key text, title text not null default 'Private title',
       excerpt text not null, uri text, source_type text not null default 'knowledge_base',
-      metadata jsonb not null default '{}', embedding vector(2) not null default '[1,0]',
+      metadata jsonb not null default '{}', embedding vector not null default '[1,0]',
       updated_at timestamptz not null default now(), primary key (id, embedding_profile)
     );
     create index on knowledge_chunks(source_id, source_version_id);
@@ -36,8 +45,9 @@ after(async () => pg.close());
 
 beforeEach(async () => {
   await pg.exec(`
-    truncate knowledge_sources, knowledge_chunks;
+    truncate knowledge_sources, knowledge_chunks, knowledge_source_versions;
     insert into knowledge_sources (id, current_version_id) values ('guide', 'v1');
+    insert into knowledge_source_versions values ('v1', 'guide', 'published'), ('v2', 'guide', 'candidate');
     insert into knowledge_chunks (id, source_id, source_version_id, excerpt, metadata)
       values ('v1:rag:access', 'guide', 'v1', 'Private excerpt one',
               '{"accessScope":"all_users","rootSourceId":"guide","sectionKey":"access"}'),
@@ -80,6 +90,260 @@ function fixture(
       .sources;
   return { db, kb, rag, counts, metrics, retrieve };
 }
+
+function hobbyFixture(t: TestContext, limit = 5) {
+  const previous = process.env;
+  process.env = { NODE_ENV: 'test', DEPLOYMENT_PROFILE: 'hobby' };
+  t.after(() => {
+    process.env = previous;
+  });
+  t.mock.method(globalThis, 'fetch', async () => {
+    throw new Error('Unexpected network access');
+  });
+  const { db } = fixture();
+  const kb = new PgvectorKnowledgeBase(
+    db,
+    new LocalHashEmbeddingService(),
+    limit,
+    ['all_users'],
+    localHashEmbeddingProfile,
+  );
+  const rag = new RagService({ search: async () => [] }, [], kb, false);
+  return { db, kb, rag };
+}
+
+void test('Hobby reads published text across profiles without comparing foreign vectors', async (t) => {
+  const { kb, db } = hobbyFixture(t);
+  await pg.exec(`
+    update knowledge_chunks set embedding = '[1,0,0]', excerpt = 'Return your library book in the blue box.' where source_version_id = 'v1';
+    insert into knowledge_chunks (id, embedding_profile, source_id, source_version_id, excerpt)
+      values ('v1:rag:extras','other:cloud','guide','v1','Use the virtual private network.'),
+             ('orphan','openai:test',null,null,'Unmanaged library book'),
+             ('incomplete','openai:test','guide',null,'Unversioned library book');
+  `);
+  const first = await kb.retrieveWithStats('library book');
+  assert.deepEqual(
+    first.sources.map((source) => source.id),
+    ['v1:rag:access'],
+  );
+  assert.equal(first.cacheStatus, 'miss');
+  assert.equal((await kb.retrieveWithStats('library book')).cacheStatus, 'hit');
+  assert.equal((await kb.retrieve('VPN'))[0]?.id, 'v1:rag:extras');
+  assert.deepEqual(await kb.retrieve('how from libra'), []);
+  assert.equal(await kb.resolveSource('orphan'), null);
+  assert.equal((await kb.resolveSource('guide', ['all_users'], 'access'))?.id, 'v1:rag:access');
+  const unexpected = t.mock.fn(async () => {
+    throw new Error('Cloud embedding attempted');
+  });
+  const stale = new PgvectorKnowledgeBase(db, { embed: unexpected }, 5, ['all_users'], profile);
+  assert.equal((await stale.retrieve('library book'))[0]?.id, 'v1:rag:access');
+  assert.equal(unexpected.mock.callCount(), 0);
+});
+
+void test('Hobby prefers local evidence, deduplicates profiles and rechecks cached bindings', async (t) => {
+  const { kb } = hobbyFixture(t);
+  await pg.exec(`
+    insert into knowledge_chunks (id, embedding_profile, source_id, source_version_id, excerpt, metadata)
+      select id, 'other:profile', source_id, source_version_id, excerpt, metadata from knowledge_chunks;
+  `);
+  assert.equal((await kb.retrieve('excerpt')).length, 1);
+  assert.equal((await kb.resolveSource('guide', ['all_users'], 'access'))?.id, 'v1:rag:access');
+  await pg.exec(`
+    insert into knowledge_chunks (id,embedding_profile,source_id,source_version_id,excerpt,metadata,embedding)
+      values ('v1:rag:access','local:hash-v1:1536','guide','v1','Local excerpt replaces the original.',
+              '{"accessScope":"all_users","sectionKey":"access"}',array_fill(1::real,array[1536])::vector),
+             ('v1:rag:other','openai:test','guide','v1','Cloud excerpt in another section.', '{"sectionKey":"other"}', '[1,0]');
+  `);
+  assert.deepEqual(
+    (await kb.retrieve('excerpt')).map((source) => source.excerpt),
+    ['Local excerpt replaces the original.'],
+  );
+  assert.equal(
+    (await kb.resolveSource('guide', ['all_users'], 'access'))?.excerpt,
+    'Local excerpt replaces the original.',
+  );
+  await pg.exec(
+    'update knowledge_chunks set metadata = \'{"accessScope":"staff"}\' where embedding_profile = \'local:hash-v1:1536\'',
+  );
+  assert.equal(await kb.resolveSource('v1:rag:access'), null);
+  assert.deepEqual(
+    (await kb.retrieve('excerpt')).map((source) => source.id),
+    ['v1:rag:other'],
+  );
+  await pg.exec(
+    "update knowledge_chunks set metadata = '{\"sectionKey\":\"other\"}' where id = 'v1:rag:access' and embedding_profile = 'local:hash-v1:1536'",
+  );
+  assert.equal(await kb.resolveSource('guide', ['all_users'], 'other'), null);
+});
+
+void test('Hobby drops a cached fallback when a different local chunk starts matching', async (t) => {
+  const { kb } = hobbyFixture(t);
+  await pg.exec(`
+    insert into knowledge_chunks (id,embedding_profile,source_id,source_version_id,excerpt,embedding)
+      values ('v1:rag:other','local:hash-v1:1536','guide','v1','Other topic.',array_fill(1::real,array[1536])::vector);
+  `);
+  assert.equal((await kb.retrieve('excerpt'))[0]?.id, 'v1:rag:access');
+  assert.equal((await kb.retrieveWithStats('excerpt')).cacheStatus, 'hit');
+  await pg.exec(`
+    insert into knowledge_chunks (id,embedding_profile,source_id,source_version_id,excerpt,embedding)
+      values ('v1:rag:new','local:hash-v1:1536','guide','v1','New local excerpt.',array_fill(1::real,array[1536])::vector);
+  `);
+  assert.deepEqual(
+    (await kb.retrieve('excerpt')).map((source) => source.id),
+    ['v1:rag:new'],
+  );
+});
+
+void test('Hobby hides ambiguous permissions across duplicate nonlocal profiles', async (t) => {
+  const { kb } = hobbyFixture(t);
+  assert.equal((await kb.retrieve('one'))[0]?.id, 'v1:rag:access');
+  await pg.exec(`
+    insert into knowledge_chunks (id, embedding_profile, source_id, source_version_id, excerpt, metadata)
+      select id, 'other:profile', source_id, source_version_id, excerpt, '{"accessScope":"staff"}'
+        from knowledge_chunks where source_version_id = 'v1';
+  `);
+  assert.deepEqual(await kb.retrieve('one'), []);
+  assert.equal(await kb.resolveSource('v1:rag:access'), null);
+});
+
+void test('Hobby checks current publication, source ownership and both ACLs on every fallback read', async (t) => {
+  const { kb } = hobbyFixture(t);
+  const exact = 'v1:rag:access';
+  const checkHidden = async () => {
+    assert.deepEqual(await kb.retrieve('one'), []);
+    assert.equal(await kb.resolveSource(exact), null);
+  };
+  assert.equal((await kb.retrieve('one'))[0]?.id, exact);
+  await pg.exec(
+    'update knowledge_chunks set metadata = \'{"accessScope":"staff"}\' where id = \'v1:rag:access\'',
+  );
+  await checkHidden();
+  assert.deepEqual(await kb.retrieve('one', ['staff']), []);
+  assert.equal((await kb.retrieve('one', ['staff', 'all_users']))[0]?.id, exact);
+  await pg.exec(
+    "update knowledge_chunks set metadata = '{}'; update knowledge_sources set access_scope = 'staff'",
+  );
+  await checkHidden();
+  assert.equal((await kb.retrieve('one', ['staff']))[0]?.id, exact);
+  await pg.exec("update knowledge_sources set access_scope = 'all_users', enabled = false");
+  await checkHidden();
+  await pg.exec(
+    "update knowledge_sources set enabled = true; update knowledge_source_versions set source_id = 'other' where id = 'v1'",
+  );
+  await checkHidden();
+  await pg.exec("update knowledge_source_versions set source_id = 'guide' where id = 'v1'");
+  assert.equal((await kb.retrieve('one'))[0]?.id, exact);
+  await pg.exec("update knowledge_sources set current_version_id = 'v2'");
+  await checkHidden();
+  assert.deepEqual(await kb.retrieve('two'), []);
+  assert.equal(await kb.resolveSource('v2:rag:access'), null);
+  await pg.exec("update knowledge_source_versions set status = 'published' where id = 'v2'");
+  assert.equal((await kb.retrieve('two'))[0]?.id, 'v2:rag:access');
+  await pg.exec("update knowledge_source_versions set status = 'rejected' where id = 'v2'");
+  assert.deepEqual(await kb.retrieve('two'), []);
+  assert.equal(await kb.resolveSource('v2:rag:access'), null);
+});
+
+void test('Hobby can cite an existing source and hides the saved answer after revocation', async (t) => {
+  const { rag } = hobbyFixture(t);
+  const grant = async () => ['all_users'];
+  const links = new SourceLinkService(rag, grant);
+  const ask = new AskService(rag, new ExcerptAnswerProvider(), new NoopLogService(), grant, links);
+  const reply = await ask.ask({ question: 'Private excerpt one' }, 'reader');
+  assert.match(reply.answer, /Private excerpt one/);
+  assert.deepEqual(reply.citationSegments?.[0]?.sourceIds, ['v1:rag:access']);
+  const session = await new InMemorySessionRepository().create({}, 'reader');
+  session.chatHistory.push({
+    id: 'answer',
+    role: 'assistant',
+    createdAt: session.createdAt,
+    content: reply.answer,
+    sources: reply.sources,
+    citationSegments: reply.citationSegments,
+  });
+  const history = async () => (await links.hydrateSession(session, 'reader')).chatHistory[0]!;
+  assert.equal((await history()).content, reply.answer);
+  await pg.exec('update knowledge_sources set enabled = false');
+  const revoked = await history();
+  assert.equal(revoked.sourceLinkStatus, 'unavailable');
+  assert.doesNotMatch(JSON.stringify(revoked), /Private excerpt one/);
+});
+
+void test('Hobby bounds fallback terms and passages even with a large configured limit', async (t) => {
+  const { kb } = hobbyFixture(t, 1000);
+  await pg.exec(`
+    insert into knowledge_chunks (id,source_id,source_version_id,excerpt)
+      select 'more-' || n, 'guide','v1','handbook' from generate_series(1, 150) n;
+  `);
+  assert.equal((await kb.retrieve('handbook')).length, 5);
+  const tokens = Array.from({ length: 32 }, (_, i) => 'word' + i);
+  assert.deepEqual(await kb.retrieve([...tokens, 'handbook'].join(' ')), []);
+  await pg.exec(
+    "update knowledge_chunks set title = 'X', excerpt = repeat(' ', 4090) || 'shipping' where id = 'v1:rag:access'",
+  );
+  assert.deepEqual(await kb.retrieve('ship'), []);
+  assert.deepEqual(await kb.retrieve('shipping'), []);
+});
+
+void test('Hobby existing-index mode excludes the sample and unversioned local snapshots from every read', async (t) => {
+  const { db, kb: demo } = hobbyFixture(t);
+  await pg.exec(`
+    insert into knowledge_sources (id, current_version_id) values ('hobby-handbook','sample'),('pending',null);
+    insert into knowledge_source_versions values ('sample','hobby-handbook','published');
+    insert into knowledge_chunks (id, embedding_profile, source_id, source_version_id, excerpt, embedding)
+      values ('sample:rag:local','local:hash-v1:1536','hobby-handbook','sample','Library sample',array_fill(1::real,array[1536])::vector),
+             ('sample:rag:cloud','openai:test','hobby-handbook','sample','Library cloudcopy','[1,0]'),
+             ('standalone','local:hash-v1:1536',null,null,'Library snapshot',array_fill(1::real,array[1536])::vector),
+             ('pending:rag:legacy','local:hash-v1:1536','pending',null,'Library legacy',array_fill(1::real,array[1536])::vector);
+  `);
+  assert.equal((await demo.retrieve('library')).length, 3);
+  assert.equal((await demo.retrieve('cloudcopy'))[0]?.id, 'sample:rag:cloud');
+  process.env.HOBBY_EXISTING_INDEX_ONLY = 'true';
+  const kb = new PgvectorKnowledgeBase(db, new LocalHashEmbeddingService());
+  assert.deepEqual(await kb.retrieve('library'), []);
+  assert.deepEqual(await kb.retrieve('cloudcopy'), []);
+  for (const id of [
+    'hobby-handbook',
+    'sample:rag:local',
+    'sample:rag:cloud',
+    'standalone',
+    'pending',
+    'pending:rag:legacy',
+  ]) {
+    assert.equal(await kb.resolveSource(id), null);
+  }
+  assert.equal((await kb.retrieve('one'))[0]?.id, 'v1:rag:access');
+  assert.equal((await kb.retrieveWithStats('one')).cacheStatus, 'hit');
+  assert.equal((await kb.resolveSource('guide', ['all_users'], 'access'))?.id, 'v1:rag:access');
+  await pg.exec("update knowledge_sources set enabled = false where id = 'guide'");
+  assert.deepEqual(await kb.retrieve('one'), []);
+  assert.equal(await kb.resolveSource('guide', ['all_users'], 'access'), null);
+});
+
+void test('Hobby existing-index mode rechecks current publication and permissions on local hits', async (t) => {
+  const { db } = hobbyFixture(t);
+  process.env.HOBBY_EXISTING_INDEX_ONLY = 'true';
+  const kb = new PgvectorKnowledgeBase(db, new LocalHashEmbeddingService());
+  await pg.exec(`
+    update knowledge_chunks set embedding_profile = 'local:hash-v1:1536', embedding = array_fill(1::real,array[1536])::vector;
+  `);
+  assert.equal((await kb.retrieve('one'))[0]?.id, 'v1:rag:access');
+  assert.equal((await kb.retrieveWithStats('one')).cacheStatus, 'hit');
+  await pg.exec(
+    'update knowledge_chunks set metadata = \'{"accessScope":"staff"}\' where source_version_id = \'v1\'',
+  );
+  assert.deepEqual(await kb.retrieve('one'), []);
+  assert.equal(await kb.resolveSource('v1:rag:access'), null);
+  await pg.exec("update knowledge_sources set current_version_id = 'v2'");
+  assert.deepEqual(await kb.retrieve('two'), []);
+  assert.equal(await kb.resolveSource('v2:rag:access'), null);
+});
+
+void test('standard local retrieval remains isolated from published foreign profiles', async () => {
+  const { kb } = fixture({}, localHashEmbeddingProfile);
+  assert.deepEqual(await kb.retrieve('excerpt'), []);
+  assert.equal(await kb.resolveSource('v1:rag:access'), null);
+});
 
 void test('a root section link resolves the unique SQL or metadata key on cold and remembered routes', async () => {
   const { rag, retrieve } = fixture();

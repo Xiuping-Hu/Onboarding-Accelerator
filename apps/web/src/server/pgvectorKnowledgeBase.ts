@@ -1,6 +1,8 @@
 import type { SourceProvenance } from '@onboarding/shared';
 import { Prisma } from '@/generated/prisma/client';
-import type { EmbeddingProvider } from './embeddingService';
+import { existingIndexOnly, isHobbyProfile } from './deploymentProfile';
+import { localHashEmbeddingProfile } from './embeddingProfile';
+import { LocalHashEmbeddingService, type EmbeddingProvider } from './embeddingService';
 import type { PrismaDatabase } from './infrastructure/prisma/prismaTypes';
 import {
   PgvectorRetrievalCache,
@@ -29,6 +31,9 @@ interface KnowledgeChunkRow {
 const columns = Prisma.sql`chunks.id, chunks.title, chunks.excerpt, chunks.uri,
     chunks.source_type, chunks.metadata, chunks.source_version_id`;
 
+const textLimits = { terms: 12, candidates: 128, results: 5, characters: 4096 } as const;
+const demoSourceId = 'hobby-handbook';
+
 // Snapshot imports predate source_id. Once their root is registered they must
 // obey the same live policy and may not compete with a published version.
 const chunkSources = Prisma.sql`from knowledge_chunks chunks
@@ -37,6 +42,8 @@ const chunkSources = Prisma.sql`from knowledge_chunks chunks
   )`;
 
 export class PgvectorKnowledgeBase {
+  private readonly hobby = isHobbyProfile();
+  private readonly existingIndex = existingIndexOnly();
   private readonly cache: PgvectorRetrievalCache;
   private readonly minScore: number;
 
@@ -48,6 +55,10 @@ export class PgvectorKnowledgeBase {
     private readonly embeddingProfile = 'openai:text-embedding-3-small',
     options: VectorCacheOptions = {},
   ) {
+    if (this.hobby) {
+      this.embeddingProfile = localHashEmbeddingProfile;
+      this.embeddings = new LocalHashEmbeddingService();
+    }
     this.cache = new PgvectorRetrievalCache(options);
     this.minScore = options.minScore ?? 0;
   }
@@ -77,8 +88,41 @@ export class PgvectorKnowledgeBase {
   // Every read needs both the live source policy and the chunk policy, even when an
   // older chunk still advertises the previous source scope in its metadata.
   // A former child with its own registration cannot inherit its old root's grants.
-  private visibleChunks(scopes: string[]) {
-    return Prisma.sql`chunks.embedding_profile = ${this.embeddingProfile}
+  private visibleChunks(scopes: string[], mode: 'vector' | 'text' | 'link' = 'vector') {
+    const local = Prisma.sql`chunks.embedding_profile = ${this.embeddingProfile}`;
+    let profile = local;
+    if (this.hobby && mode !== 'vector') {
+      // Only versioned publications are eligible across profiles. Choose one physical
+      // ID before filtering by audience so a stale copy cannot bypass a tighter ACL.
+      const foreign = Prisma.sql`chunks.embedding_profile <> ${this.embeddingProfile}
+        and chunks.source_id is not null and chunks.source_version_id is not null
+        and not exists (
+          select 1 from knowledge_chunks peer
+           where peer.id = chunks.id and (
+             peer.embedding_profile = ${this.embeddingProfile}
+             or peer.embedding_profile < chunks.embedding_profile
+             or peer.source_id is distinct from chunks.source_id
+             or peer.source_version_id is distinct from chunks.source_version_id
+             or coalesce(peer.metadata->>'accessScope', sources.access_scope)
+                is distinct from coalesce(chunks.metadata->>'accessScope', sources.access_scope)
+           )
+        )`;
+      profile = mode === 'text' ? foreign : Prisma.sql`(${local} or (${foreign}))`;
+    }
+    const published = this.hobby
+      ? Prisma.sql`and (chunks.source_version_id is null or exists (
+          select 1 from knowledge_source_versions version
+           where version.id = chunks.source_version_id and version.source_id = chunks.source_id
+             and version.status = 'published'
+        ))`
+      : Prisma.empty;
+    // The existing-index deployment also excludes local snapshots and any
+    // previously published copy of the bundled demo from search and links.
+    const reviewed = this.existingIndex
+      ? Prisma.sql`and chunks.source_id is not null and chunks.source_id <> ${demoSourceId}
+          and chunks.source_version_id is not null`
+      : Prisma.empty;
+    return Prisma.sql`${profile} ${published} ${reviewed}
          and coalesce(chunks.metadata->>'accessScope', sources.access_scope, 'all_users')
              in (${Prisma.join(scopes)})
          and (chunks.source_id is not null or not exists (
@@ -100,8 +144,26 @@ export class PgvectorKnowledgeBase {
   // cannot affect ranking unless it still exposes legacy rows. Both legacy probes
   // constrain (source_id, source_version_id), including the (null, null) key.
   private revisions(scopes: string[]) {
+    // Reindexing can add a newly preferred local passage without moving the
+    // published version pointer or rewriting the cached foreign passage.
+    const localIndex = this.hobby
+      ? Prisma.sql`, (
+          select jsonb_build_array(count(*), max(local_chunk.updated_at))
+            from knowledge_chunks local_chunk
+           where local_chunk.source_id = s.id and local_chunk.source_version_id = s.current_version_id
+             and local_chunk.embedding_profile = ${this.embeddingProfile}
+        )`
+      : Prisma.empty;
+    const eligibleSource = this.existingIndex
+      ? Prisma.sql`s.id <> ${demoSourceId} and s.current_version_id is not null`
+      : Prisma.sql`(s.current_version_id is not null or exists (
+          select 1 from knowledge_chunks legacy
+           where legacy.source_id = s.id and legacy.source_version_id is null
+             and legacy.embedding_profile = ${this.embeddingProfile}
+             and coalesce(legacy.metadata->>'accessScope', s.access_scope) in (${Prisma.join(scopes)})
+        ))`;
     return Prisma.sql`
-      jsonb_build_array(chunks.updated_at, chunks.xmin::text)::text as row_revision,
+      jsonb_build_array(chunks.updated_at, chunks.xmin::text, chunks.embedding_profile)::text as row_revision,
       (select case when exists (
          select 1 ${chunkSources}
           where chunks.source_id is null and chunks.source_version_id is null
@@ -109,18 +171,13 @@ export class PgvectorKnowledgeBase {
        ) then null else (
          select case when bool_and(nullif(s.current_version_id, '') is not null) then
            encode(sha256(convert_to(jsonb_agg(
-             jsonb_build_array(s.id, s.current_version_id, s.updated_at, s.access_scope)
+             jsonb_build_array(s.id, s.current_version_id, s.updated_at, s.access_scope ${localIndex})
              order by s.id
            )::text, 'UTF8')), 'hex')
          end
            from knowledge_sources s
           where s.enabled = true and s.access_scope in (${Prisma.join(scopes)})
-            and (s.current_version_id is not null or exists (
-              select 1 from knowledge_chunks legacy
-               where legacy.source_id = s.id and legacy.source_version_id is null
-                 and legacy.embedding_profile = ${this.embeddingProfile}
-                 and coalesce(legacy.metadata->>'accessScope', s.access_scope) in (${Prisma.join(scopes)})
-            ))
+            and ${eligibleSource}
        ) end) as revision,`;
   }
 
@@ -166,17 +223,25 @@ export class PgvectorKnowledgeBase {
        order by score desc, chunks.id
        limit ${this.limit}`);
 
-    // Lack of permission to read a revision token must never authorize a stale entry.
-    const candidates = captureRevision
-      ? await select(this.revisions(scopes)).catch(() => select(Prisma.empty))
-      : await select(Prisma.empty);
+    const read = async (query: (revision: Prisma.Sql) => Promise<KnowledgeChunkRow[]>) => {
+      // Lack of permission to read a revision token must never authorize a stale entry.
+      const candidates = captureRevision
+        ? await query(this.revisions(scopes)).catch(() => query(Prisma.empty))
+        : await query(Prisma.empty);
+      return candidates.flatMap((row) => {
+        const raw = Number(row.score);
+        const score = Math.min(0.99, raw);
+        return Number.isFinite(raw) && score > 0 && score >= this.minScore
+          ? [{ ...row, score }]
+          : [];
+      });
+    };
     // Apply the public score cap only after ranking: two strong matches must
     // not tie on their IDs when one has better cosine similarity.
-    const rows = candidates.flatMap((row) => {
-      const raw = Number(row.score);
-      const score = Math.min(0.99, raw);
-      return Number.isFinite(raw) && score > 0 && score >= this.minScore ? [{ ...row, score }] : [];
-    });
+    let rows = await read(select);
+    if (this.hobby && !rows.length && keywords?.length) {
+      rows = await read((revision) => this.searchPublishedText(keywords, scopes, revision));
+    }
     const sources = rows.map((row) => toSource(row, row.score));
     const revision = rows[0]?.revision;
     if (
@@ -193,12 +258,43 @@ export class PgvectorKnowledgeBase {
     return { sources, references: { revision, matches } };
   }
 
+  private searchPublishedText(keywords: string[], scopes: string[], revision: Prisma.Sql) {
+    const terms = keywords.slice(0, textLimits.terms);
+    // Add a separator and read one character past the limit. A trailing token
+    // without its separator straddles the boundary and must not count as a word.
+    const body = Prisma.sql`lower(left(concat_ws(' ', chunks.title, chunks.metadata->>'section',
+      chunks.excerpt, ''), ${textLimits.characters + 1}::int))`;
+    // Narrow the authorized candidates before tokenizing. Only exact words count.
+    // This query neither selects foreign embeddings nor computes vector distances.
+    return this.db.$queryRaw<KnowledgeChunkRow[]>(Prisma.sql`
+      with candidates as materialized (
+        select chunks.id, chunks.embedding_profile, ${body} as body
+        ${chunkSources}
+        where ${this.visibleChunks(scopes, 'text')}
+          and ${body} like any(array[${Prisma.join(terms.map((word) => '%' + word + '%'))}]::text[])
+        order by chunks.id
+        limit ${textLimits.candidates}
+      )
+      select ${columns}, ${revision} matched.words::float / ${terms.length}::float as score
+        from candidates
+        join knowledge_chunks chunks using (id, embedding_profile)
+        join lateral (
+          select count(distinct word) as words
+            from regexp_split_to_table(
+              regexp_replace(candidates.body, '[[:alnum:]]+$', ''), '[^[:alnum:]]+'
+            ) as token(word)
+           where word = any(array[${Prisma.join(terms)}]::text[])
+        ) matched on matched.words > 0
+       order by score desc, chunks.id
+       limit ${Math.min(this.limit, textLimits.results)}`);
+  }
+
   private async revalidate(references: RankedReferences, scopes: string[]) {
     const rows = await this.db.$queryRaw<KnowledgeChunkRow[]>(Prisma.sql`
       select ${columns}, ${this.revisions(scopes)} 0 as score
         ${chunkSources}
        where chunks.id in (${Prisma.join(references.matches.map(({ id }) => id))})
-         and ${this.visibleChunks(scopes)}`);
+         and ${this.visibleChunks(scopes, 'link')}`);
     if (rows.length !== references.matches.length) return undefined;
 
     const byId = new Map(rows.map((row) => [row.id, row]));
@@ -243,7 +339,7 @@ export class PgvectorKnowledgeBase {
        ${chunkSources}
        where ${identity}
          ${section}
-         and ${this.visibleChunks(allowedAccessScopes)}
+         and ${this.visibleChunks(allowedAccessScopes, 'link')}
        order by case
                   when chunks.id = ${sourceId} then 0
                   when chunks.source_id = ${sourceId} then 1

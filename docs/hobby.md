@@ -23,9 +23,19 @@ HOBBY_USAGE_PERCENT=0
 
 Configure `DATABASE_URL`, the matching Microsoft Entra tenant, client, callback and secret, and the existing Cron authorization secret in the hosting environment. Set secure cookies and the required PostgreSQL TLS settings. Keep secrets out of Git. Use the smallest authorized source list. Verify that the existing project root and production environment match these settings before enabling the profile. Omitting the profile or selecting `standard` preserves standard behavior. Unknown names fail closed.
 
+## Keep an existing approved index
+
+For a personal demo with existing approved material, set `DEPLOYMENT_PROFILE=hobby` and `HOBBY_EXISTING_INDEX_ONLY=true` together in Production. Redeploy after saving the settings. Use the same settings for any separate jobs pointed at this database. This option requires PostgreSQL and uses it for sessions and retrieval. It disables sample answers and input adapters. Microsoft sign-in and existing access rules remain in force.
+
+The build still runs schema migrations and validates the application settings. Registry synchronization skips all sources, including the sample handbook. The ingestion heartbeat checks its authorization and then skips dispatch without spending an action. CLI jobs using this option cannot change the index. Existing schedules and queued jobs stay in the database. Review them before turning the option off.
+
+If a local search misses, Hobby can match words in the text of current, published versions from older indexes. The lookup checks source and passage permissions, uses up to 12 search terms and scores up to 128 candidate passages. It never compares vectors from different embedding models. Revoked, unpublished and ambiguous material stays unavailable. Check a known source after deployment.
+
+Use `GET /health` to check that the response header `x-deployment-profile` is `hobby`, and `GET /ready` to verify database connectivity. These checks do not validate the contents of the index. To change back to `standard`, clear `HOBBY_EXISTING_INDEX_ONLY` in the same release.
+
 ## Isolate the demo sources
 
-Hobby uses [config/rag-sources.hobby.json](../config/rag-sources.hobby.json) for the production build, schedule sync and manual ingestion. The supplied `hobby-handbook` contains only sample text. It requires manual ingestion and review. Standard deployments retain their existing source registry. An explicit `--config` selects a different registry for that command. Check its contents before using it.
+With `HOBBY_EXISTING_INDEX_ONLY` off, Hobby uses [config/rag-sources.hobby.json](../config/rag-sources.hobby.json) for the production build, schedule sync and manual ingestion. The supplied `hobby-handbook` contains only sample text. It requires manual ingestion and review. Standard deployments retain their existing source registry. An explicit `--config` selects a different registry for that command. Check its contents before using it.
 
 Registry synchronization updates listed records. It leaves other sources and queued jobs in the database. Start with an isolated database and check for any previous jobs before enabling the daily heartbeat. A profile switch alone cannot remove previously registered sources.
 

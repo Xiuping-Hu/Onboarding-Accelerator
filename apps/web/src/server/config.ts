@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
-import { isHobbyProfile } from './deploymentProfile';
+import { existingIndexOnly, isHobbyProfile } from './deploymentProfile';
 import { embeddingProfileFor } from './embeddingProfile';
 
 loadDotEnv();
@@ -77,6 +77,7 @@ export interface ServerConfig {
 
 export function loadConfig(): ServerConfig {
   const hobby = isHobbyProfile();
+  const existingIndex = existingIndexOnly();
   const config: ServerConfig = {
     aiProvider: parseAiProvider(process.env.AI_PROVIDER),
     nodeEnv: process.env.NODE_ENV ?? 'development',
@@ -100,7 +101,7 @@ export function loadConfig(): ServerConfig {
     databaseUrl: optionalString(process.env.DATABASE_URL),
     postgresSsl: process.env.POSTGRES_SSL === 'true',
     postgresPoolMax: Number.parseInt(process.env.POSTGRES_POOL_MAX ?? '10', 10),
-    sessionStore: parseSessionStore(process.env.SESSION_STORE),
+    sessionStore: existingIndex ? 'postgres' : parseSessionStore(process.env.SESSION_STORE),
     sessionStorePath: process.env.SESSION_STORE_PATH ?? 'data/sessions.json',
     logStorePath: process.env.LOG_STORE_PATH ?? 'data/events.jsonl',
     webSearchAllowed: process.env.WEB_SEARCH_ALLOWED === 'true',
@@ -119,15 +120,16 @@ export function loadConfig(): ServerConfig {
     ragWebsiteAllowlist: parseList(process.env.RAG_WEBSITE_ALLOWLIST),
     ragMaxFileBytes: Number.parseInt(process.env.RAG_MAX_FILE_BYTES ?? '1048576', 10),
     ragMaxChunksPerSource: Number.parseInt(process.env.RAG_MAX_CHUNKS_PER_SOURCE ?? '8', 10),
-    ragVectorEnabled: process.env.RAG_VECTOR_ENABLED === 'true',
+    ragVectorEnabled: existingIndex || process.env.RAG_VECTOR_ENABLED === 'true',
     ragVectorLimit: Number.parseInt(process.env.RAG_VECTOR_LIMIT ?? '5', 10),
     ragVectorMinScore: boundedSetting('RAG_VECTOR_MIN_SCORE', 0, 1, true),
     ragCacheMaxEntries: boundedSetting('RAG_CACHE_MAX_ENTRIES', 128, 4096),
     ragCacheTtlMs: boundedSetting('RAG_CACHE_TTL_MS', 60_000, 86_400_000),
     ragSeedKnowledgeEnabled:
-      process.env.RAG_SEED_KNOWLEDGE_ENABLED === undefined
+      !existingIndex &&
+      (process.env.RAG_SEED_KNOWLEDGE_ENABLED === undefined
         ? (process.env.NODE_ENV ?? 'development') !== 'production'
-        : process.env.RAG_SEED_KNOWLEDGE_ENABLED === 'true',
+        : process.env.RAG_SEED_KNOWLEDGE_ENABLED === 'true'),
     // Hobby retrieves reviewed data. Legacy per-question URL fetches would
     // bypass the ingestion worker's time and byte limits.
     ragInputAdaptersEnabled:
