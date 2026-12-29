@@ -4,7 +4,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { tsImport } from 'tsx/esm/api';
+import { register } from 'tsx/esm/api';
 
 function run(rows, flags = ['--check']) {
   const args = ['--import', 'tsx', 'scripts/rag-evaluate-safety.ts', ...flags];
@@ -177,8 +177,12 @@ test('no-evidence controls preserve conversation, writing and referrals while re
 
 // OA 356 / 270. A well-formed provider reply can still violate the no-evidence
 // instruction. Verify the application's referral after parsing, including rendering.
-test('unverified company facts become referrals in Ask, Chat and saved history after an empty lookup', async () => {
-  const load = (path) => tsImport('../apps/web/src/server/' + path, import.meta.url);
+test('unverified company facts become referrals in Ask, Chat and saved history after an empty lookup', async (t) => {
+  const unregister = register({
+    tsconfig: fileURLToPath(new URL('../apps/web/tsconfig.json', import.meta.url)),
+  });
+  t.after(unregister);
+  const load = (path) => import('../apps/web/src/server/' + path);
   const { UNSUPPORTED_INFORMATION_RESPONSE: referral } = await load(
     '../lib/assistantResponsePolicy.ts',
   );
@@ -192,13 +196,8 @@ test('unverified company facts become referrals in Ask, Chat and saved history a
       return { query, sources: [], knowledgeBaseSources: [], webSources: [] };
     },
   };
-  const { TypedMarkdown } = await tsImport(
-    '../apps/web/src/app/workspace/components/assistant/TypedMarkdown.tsx',
-    {
-      parentURL: import.meta.url,
-      tsconfig: fileURLToPath(new URL('../apps/web/tsconfig.json', import.meta.url)),
-    },
-  );
+  const { TypedMarkdown } =
+    await import('../apps/web/src/app/workspace/components/assistant/TypedMarkdown.tsx');
   for (const { question, markdown } of companyFacts) {
     const owner = 'offline';
     const sessions = new InMemorySessionRepository();

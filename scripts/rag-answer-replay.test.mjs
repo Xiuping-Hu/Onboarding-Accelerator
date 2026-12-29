@@ -3,9 +3,11 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { tsImport } from 'tsx/esm/api';
+import { register } from 'tsx/esm/api';
 
 const tsconfig = fileURLToPath(new URL('./tsconfig.json', import.meta.url));
+const unregister = register({ tsconfig });
+test.after(unregister);
 
 function run(...args) {
   return spawnSync(
@@ -33,10 +35,7 @@ function run(...args) {
 }
 
 test('the extractive adapter cannot turn titles, metadata or question text into an answer', async () => {
-  const { offlineAnswers } = await tsImport('./rag-answer-replay.ts', {
-    parentURL: import.meta.url,
-    tsconfig,
-  });
+  const { offlineAnswers } = await import('./rag-answer-replay.ts');
   const body = 'Meet your team lead and complete training.';
   const request = {
     get prompt() {
@@ -80,10 +79,7 @@ test('the extractive adapter cannot turn titles, metadata or question text into 
 });
 
 test('referrals are explicit and missing evidence bindings cannot silently pass as abstention', async () => {
-  const { toCandidate } = await tsImport('./rag-answer-replay.ts', {
-    parentURL: import.meta.url,
-    tsconfig,
-  });
+  const { toCandidate } = await import('./rag-answer-replay.ts');
   const entry = { answer: 'Extracted.', sources: [], citationSegments: [] };
   assert.throws(() => toCandidate(entry, 'retrieval'));
   const cited = {
@@ -124,11 +120,10 @@ test('the full AskService replay covers all seed and vector checks', () => {
 });
 
 test('title-only timing leaves both new-hire checks and the manager part uncovered', async () => {
-  const load = (path) => tsImport(path, { parentURL: import.meta.url, tsconfig });
-  const { offlineAnswers } = await load('./rag-answer-replay.ts');
-  const { RagService } = await load('../apps/web/src/server/modules/rag/rag.service.ts');
-  const { DisabledWebSearchProvider } = await load('../apps/web/src/server/webSearchProvider.ts');
-  const { splitRequests } = await load('../apps/web/src/server/retrievalQuery.ts');
+  const { offlineAnswers } = await import('./rag-answer-replay.ts');
+  const { RagService } = await import('../apps/web/src/server/modules/rag/rag.service.ts');
+  const { DisabledWebSearchProvider } = await import('../apps/web/src/server/webSearchProvider.ts');
+  const { splitRequests } = await import('../apps/web/src/server/retrievalQuery.ts');
   const rag = new RagService(new DisabledWebSearchProvider());
   const legacyBody =
     'New hires should confirm account access, meet their manager, review team rituals, and complete required training.';
